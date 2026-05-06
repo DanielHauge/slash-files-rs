@@ -1,0 +1,115 @@
+<section class="panel-card panel-card-wide">
+  <form id="file-actions-form"
+        data-delete-url="{{ routes.delete_selected }}"
+        data-download-url="{{ routes.download_selected }}"
+        hx-target="#content"
+        hx-swap="innerHTML">
+    <div class="panel-header">
+      <div>
+        <p class="eyebrow">Search</p>
+        <h3>Flatten the tree by filename</h3>
+      </div>
+      <div class="toolbar-search">
+        <input type="search"
+               name="q"
+               value="{{ current_query }}"
+               placeholder="Try png, invoice, report..."
+               autocomplete="off"
+               hx-get="{{ routes.search }}"
+               hx-include="#file-actions-form"
+               hx-target="#content"
+               hx-trigger="keyup changed delay:250ms"
+               hx-swap="innerHTML">
+      </div>
+    </div>
+
+    <input type="hidden" name="path" value="{{ current_path }}">
+    <input type="hidden" name="batch" value="{{ batch_serialized }}">
+
+    {% if batch_entries.len() > 0 %}
+    <div class="batch-tray" data-batch-action-root>
+      <div class="batch-tray-header">
+        <div class="batch-tray-copy">
+          <span class="batch-count">{{ batch_entries.len() }} queued</span>
+          <span class="batch-help">The batch persists while you move between search results and folders.</span>
+        </div>
+        <div class="batch-actions-panel">
+          <select class="batch-action-select" name="batch_action" data-batch-action-select>
+            {% if features.enable_delete %}
+            <option value="delete">Delete batch</option>
+            {% endif %}
+            {% if features.enable_download %}
+            <option value="download-individual">Download files individually</option>
+            <option value="download-structured">Download structured zip</option>
+            <option value="download-flat">Download flatten zip</option>
+            {% endif %}
+          </select>
+          <label class="batch-delete-after" data-delete-after hidden>
+            <input type="checkbox" name="delete_after_download">
+            <span>Delete after successful download</span>
+          </label>
+          <button class="table-action"
+                  type="button"
+                  onclick="slashFilesRunBatchAction(this)">
+            Run batch action
+          </button>
+        </div>
+      </div>
+      <div class="batch-chip-list">
+        {% for batch_entry in batch_entries %}
+        <button class="batch-chip"
+                type="button"
+                hx-get="{{ routes.search }}?path={{ current_path|urlencode }}&q={{ current_query|urlencode }}&selected={{ selected_relative_path|urlencode }}&batch={{ batch_serialized|urlencode }}&batch_remove={{ batch_entry.relative_path|urlencode }}"
+                hx-target="#content"
+                hx-swap="innerHTML">
+          <span>{{ batch_entry.display_path }}</span>
+          <span class="batch-chip-remove">Remove</span>
+        </button>
+        {% endfor %}
+      </div>
+    </div>
+    {% endif %}
+
+    {% if let Some(action_notice) = action_notice %}
+    <div class="action-notice">{{ action_notice }}</div>
+    {% endif %}
+
+    {% if results.query.is_empty() %}
+    <div class="empty-state">
+      <h4>Search across the configured root</h4>
+      <p>Type part of a filename to flatten nested folders into one result list.</p>
+    </div>
+    {% else %}
+    <div class="stats-row">
+      <span>{{ results.total_matches }} match{% if results.total_matches != 1 %}es{% endif %} for “{{ results.query }}”</span>
+      {% if results.is_truncated %}
+      <span>Showing the first {{ results.entries.len() }} results for now.</span>
+      {% else %}
+      <span>Click rows to preview files or open folders. Batch actions stay queued separately.</span>
+      {% endif %}
+    </div>
+
+    {% if results.total_matches == 0 %}
+    <div class="empty-state">
+      <h4>No matches yet</h4>
+      <p>Try a broader substring like an extension, prefix, or project name.</p>
+    </div>
+    {% else %}
+    {% if let Some(preview_html) = preview_html %}
+    <div class="workspace-split">
+      <div class="table-wrap">
+        {% include "file_table.html" %}
+      </div>
+      <aside id="preview-panel" class="preview-shell">
+        {{ preview_html|safe }}
+      </aside>
+    </div>
+    {% else %}
+    <div class="table-wrap">
+      {% include "file_table.html" %}
+    </div>
+    {% endif %}
+    {% endif %}
+    {% endif %}
+  </form>
+</section>

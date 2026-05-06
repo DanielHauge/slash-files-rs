@@ -1,0 +1,16 @@
+<p class="eyebrow">{{ preview.eyebrow }}</p>
+<div class="preview-heading">
+  <h4>{{ preview.title }}</h4>
+  <div class="preview-heading-actions">
+    <span class="preview-mime">{{ preview.subtitle }}</span>
+    <button class="preview-close"
+            type="button"
+            hx-get="{{ close_url }}"
+            hx-target="#content"
+            hx-swap="innerHTML"
+            aria-label="Close preview">
+      ×
+    </button>
+  </div>
+</div>
+<div class="preview-body">{{ preview.body_html|safe }}</div>

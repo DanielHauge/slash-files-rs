@@ -1,0 +1,66 @@
+<table class="file-table">
+  <thead>
+    <tr>
+      <th>Batch</th>
+      <th>Name</th>
+      <th>Size</th>
+      <th>Modified</th>
+      <th>Permissions</th>
+      <th>Action</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for entry in entries %}
+    {% if entry.is_directory %}
+    <tr class="file-row"
+        hx-get="{{ routes.browse }}?path={{ entry.relative_path|urlencode }}&batch={{ batch_serialized|urlencode }}"
+        hx-target="#content"
+        hx-swap="innerHTML">
+    {% else %}
+    <tr class="file-row{% if entry.relative_path == selected_relative_path %} file-row-selected{% endif %}"
+        hx-get="{% if current_query.is_empty() %}{{ routes.browse }}?path={{ current_path|urlencode }}&selected={{ entry.relative_path|urlencode }}&batch={{ batch_serialized|urlencode }}{% else %}{{ routes.search }}?path={{ current_path|urlencode }}&q={{ current_query|urlencode }}&selected={{ entry.relative_path|urlencode }}&batch={{ batch_serialized|urlencode }}{% endif %}"
+        hx-target="#content"
+        hx-swap="innerHTML">
+    {% endif %}
+      <td>
+        <button class="batch-toggle{% if entry.in_batch %} batch-toggle-active{% endif %}"
+                type="button"
+                onclick="event.stopPropagation()"
+                hx-get="{% if current_query.is_empty() %}{{ routes.browse }}?path={{ current_path|urlencode }}&selected={{ selected_relative_path|urlencode }}&batch={{ batch_serialized|urlencode }}{% else %}{{ routes.search }}?path={{ current_path|urlencode }}&q={{ current_query|urlencode }}&selected={{ selected_relative_path|urlencode }}&batch={{ batch_serialized|urlencode }}{% endif %}{% if entry.in_batch %}&batch_remove={{ entry.relative_path|urlencode }}{% else %}&batch_add={{ entry.relative_path|urlencode }}{% endif %}"
+                hx-target="#content"
+                hx-swap="innerHTML"
+                aria-label="{% if entry.in_batch %}Remove from batch{% else %}Add to batch{% endif %}">
+          {% if entry.in_batch %}−{% else %}+{% endif %}
+        </button>
+      </td>
+      <td>
+        <div class="file-cell">
+          <span class="file-icon {% if entry.is_directory %}file-icon-folder{% else %}file-icon-file{% endif %}"
+                aria-hidden="true"></span>
+          <div class="file-name-stack">
+            <span class="file-name">{{ entry.name }}</span>
+            <span class="file-path">{{ entry.relative_path }}</span>
+          </div>
+        </div>
+      </td>
+      <td>{{ entry.size_label }}</td>
+      <td>{{ entry.modified_label }}</td>
+      <td>{{ entry.permissions_label }}</td>
+      <td>
+        {% if entry.is_directory %}
+        <span class="table-action-muted">Folder</span>
+        {% else %}
+        <div class="table-action-group">
+          <a class="table-action"
+             href="{{ routes.raw_file_url(entry.relative_path) }}"
+             download
+             onclick="event.stopPropagation()">
+            Download
+          </a>
+        </div>
+        {% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>

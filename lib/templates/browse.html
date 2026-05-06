@@ -1,0 +1,120 @@
+<section class="panel-card panel-card-wide">
+  <form id="file-actions-form"
+        data-delete-url="{{ routes.delete_selected }}"
+        data-download-url="{{ routes.download_selected }}"
+        hx-target="#content"
+        hx-swap="innerHTML">
+    <div class="panel-header">
+      <div>
+        <p class="eyebrow">Browse</p>
+        <h3>Files and folders</h3>
+        <div class="path-crumbs" aria-label="Current path">
+          {% for breadcrumb in listing.breadcrumbs %}
+          {% if !loop.first %}
+          <span class="path-separator">/</span>
+          {% endif %}
+          <button class="path-crumb"
+                  hx-get="{{ routes.browse }}?path={{ breadcrumb.path|urlencode }}&batch={{ batch_serialized|urlencode }}"
+                  hx-target="#content"
+                  hx-swap="innerHTML">
+            {{ breadcrumb.name }}
+          </button>
+          {% endfor %}
+        </div>
+      </div>
+
+      {% if features.enable_search %}
+      <div class="toolbar-search">
+        <input type="search"
+               name="q"
+               value="{{ current_query }}"
+               placeholder="Search every folder..."
+               autocomplete="off"
+               hx-get="{{ routes.search }}"
+               hx-include="#file-actions-form"
+                hx-target="#content"
+                hx-trigger="keyup changed delay:250ms"
+                hx-swap="innerHTML">
+      </div>
+      {% endif %}
+    </div>
+
+    <input type="hidden" name="path" value="{{ current_path }}">
+    <input type="hidden" name="batch" value="{{ batch_serialized }}">
+
+    {% if batch_entries.len() > 0 %}
+    <div class="batch-tray" data-batch-action-root>
+      <div class="batch-tray-header">
+        <div class="batch-tray-copy">
+          <span class="batch-count">{{ batch_entries.len() }} queued</span>
+          <span class="batch-help">This batch stays active while you browse or preview.</span>
+        </div>
+        <div class="batch-actions-panel">
+          <select class="batch-action-select" name="batch_action" data-batch-action-select>
+            {% if features.enable_delete %}
+            <option value="delete">Delete batch</option>
+            {% endif %}
+            {% if features.enable_download %}
+            <option value="download-individual">Download files individually</option>
+            <option value="download-structured">Download structured zip</option>
+            <option value="download-flat">Download flatten zip</option>
+            {% endif %}
+          </select>
+          <label class="batch-delete-after" data-delete-after hidden>
+            <input type="checkbox" name="delete_after_download">
+            <span>Delete after successful download</span>
+          </label>
+          <button class="table-action"
+                  type="button"
+                  onclick="slashFilesRunBatchAction(this)">
+            Run batch action
+          </button>
+        </div>
+      </div>
+      <div class="batch-chip-list">
+        {% for batch_entry in batch_entries %}
+        <button class="batch-chip"
+                type="button"
+                hx-get="{% if current_query.is_empty() %}{{ routes.browse }}?path={{ current_path|urlencode }}&selected={{ selected_relative_path|urlencode }}&batch={{ batch_serialized|urlencode }}&batch_remove={{ batch_entry.relative_path|urlencode }}{% else %}{{ routes.search }}?path={{ current_path|urlencode }}&q={{ current_query|urlencode }}&selected={{ selected_relative_path|urlencode }}&batch={{ batch_serialized|urlencode }}&batch_remove={{ batch_entry.relative_path|urlencode }}{% endif %}"
+                hx-target="#content"
+                hx-swap="innerHTML">
+          <span>{{ batch_entry.display_path }}</span>
+          <span class="batch-chip-remove">Remove</span>
+        </button>
+        {% endfor %}
+      </div>
+    </div>
+    {% endif %}
+
+    {% if let Some(action_notice) = action_notice %}
+    <div class="action-notice">{{ action_notice }}</div>
+    {% endif %}
+
+    <div class="stats-row">
+      <span>{{ listing.total_entries }} item{% if listing.total_entries != 1 %}s{% endif %}</span>
+      <span>Click rows to open folders or preview files. Use the large plus/minus controls to build a persistent batch.</span>
+    </div>
+
+    {% if listing.total_entries == 0 %}
+    <div class="empty-state">
+      <h4>This folder is empty</h4>
+      <p>Drop files into the configured root and they will show up here on the next refresh.</p>
+    </div>
+    {% else %}
+    {% if let Some(preview_html) = preview_html %}
+    <div class="workspace-split">
+      <div class="table-wrap">
+        {% include "file_table.html" %}
+      </div>
+      <aside id="preview-panel" class="preview-shell">
+        {{ preview_html|safe }}
+      </aside>
+    </div>
+    {% else %}
+    <div class="table-wrap">
+      {% include "file_table.html" %}
+    </div>
+    {% endif %}
+    {% endif %}
+  </form>
+</section>

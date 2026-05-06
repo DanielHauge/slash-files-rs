@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{ branding.title }} · Batch action</title>
+    {% if let Some(favicon_url) = branding.favicon_url %}
+    <link rel="icon" href="{{ favicon_url }}">
+    {% endif %}
+    <link rel="stylesheet" href="{{ routes.static_styles_css }}">
+</head>
+<body>
+  <div class="app-shell">
+    <main class="content-shell">
+      <section class="panel-card batch-progress-card"
+               data-batch-download
+               data-delete-url="{{ routes.delete_selected }}"
+               data-batch="{{ batch_serialized }}"
+               data-delete-after="{% if delete_after_download %}true{% else %}false{% endif %}"
+               {% if let Some(status_url) = archive_job_status_url %}data-archive-status-url="{{ status_url }}"{% endif %}
+               {% if let Some(file_url) = archive_job_file_url %}data-archive-file-url="{{ file_url }}"{% endif %}>
+        <p class="eyebrow">Batch action</p>
+        <h1>{{ mode_label }}</h1>
+        <p class="tagline">
+          {% if delete_after_download %}
+          Files will be deleted after the download flow reaches the browser successfully enough to continue.
+          {% else %}
+          The source files will stay on disk after download.
+          {% endif %}
+        </p>
+
+        <div class="progress-block">
+          <div class="progress-header">
+            <span id="batch-progress-phase">Preparing…</span>
+            <span id="batch-progress-count">0 / {{ total_files }}</span>
+          </div>
+          <div class="progress-track">
+            <span id="batch-progress-overall-bar" class="progress-bar-fill"></span>
+          </div>
+        </div>
+
+        <div class="progress-block">
+          <div class="progress-header">
+            <span id="batch-progress-current-label">Waiting for the first file…</span>
+            <span id="batch-progress-current-percent">0%</span>
+          </div>
+          <div class="progress-track">
+            <span id="batch-progress-current-bar" class="progress-bar-fill progress-bar-fill-accent"></span>
+          </div>
+        </div>
+
+        <div id="batch-progress-status" class="action-notice">Opening the download workflow…</div>
+
+        <div class="download-progress-list">
+          {% for entry in entries %}
+          <div class="download-progress-item"
+               data-download-entry
+               data-label="{{ entry.relative_path }}"
+               data-url="{{ entry.download_url }}">
+            <span>{{ entry.relative_path }}</span>
+          </div>
+          {% endfor %}
+        </div>
+
+        <a class="table-action table-action-secondary" href="{{ routes.mount_path }}">Back to browser</a>
+      </section>
+    </main>
+  </div>
+  <script>
+    (() => {
+      const root = document.querySelector("[data-batch-download]");
+      if (!root) return;
+
+      const entries = Array.from(root.querySelectorAll("[data-download-entry]")).map((entry) => ({
+        label: entry.dataset.label,
+        url: entry.dataset.url
+      }));
+      const deleteUrl = root.dataset.deleteUrl;
+      const batch = root.dataset.batch;
+      const deleteAfter = root.dataset.deleteAfter === "true";
+      const archiveStatusUrl = root.dataset.archiveStatusUrl;
+      const archiveFileUrl = root.dataset.archiveFileUrl;
+
+      const overallBar = document.getElementById("batch-progress-overall-bar");
+      const currentBar = document.getElementById("batch-progress-current-bar");
+      const phase = document.getElementById("batch-progress-phase");
+      const count = document.getElementById("batch-progress-count");
+      const label = document.getElementById("batch-progress-current-label");
+      const percent = document.getElementById("batch-progress-current-percent");
+      const status = document.getElementById("batch-progress-status");
+
+      const setOverall = (done, total) => {
+        count.textContent = `${done} / ${total}`;
+        overallBar.style.width = `${total === 0 ? 0 : (done / total) * 100}%`;
+      };
+
+      const setCurrent = (text, value) => {
+        label.textContent = text;
+        percent.textContent = `${value}%`;
+        currentBar.style.width = `${value}%`;
+      };
+
+      const fetchWithProgress = async (url, onProgress) => {
+        const response = await fetch(url);
+        if (!response.ok) {
+          throw new Error(`Request failed with ${response.status}`);
+        }
+
+        const contentLength = Number(response.headers.get("content-length") || 0);
+        const disposition = response.headers.get("content-disposition") || "";
+        const match = disposition.match(/filename="([^"]+)"/);
+        const fileName = match ? match[1] : "download";
+        const reader = response.body?.getReader();
+
+        if (!reader) {
+          const blob = await response.blob();
+          onProgress(100);
+          return { blob, fileName };
+        }
+
+        let received = 0;
+        const chunks = [];
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          chunks.push(value);
+          received += value.length;
+          const valuePercent = contentLength > 0 ? Math.min(100, Math.round((received / contentLength) * 100)) : 0;
+          onProgress(valuePercent);
+        }
+
+        onProgress(100);
+        return { blob: new Blob(chunks), fileName };
+      };
+
+      const triggerBrowserDownload = (blob, fileName) => {
+        const objectUrl = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = objectUrl;
+        link.download = fileName;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+      };
+
+      const maybeDeleteBatch = async () => {
+        if (!deleteAfter || !batch) return;
+
+        status.textContent = "Deleting source files after download…";
+        const body = new URLSearchParams({ path: "", q: "", batch });
+        const response = await fetch(deleteUrl, {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body
+        });
+
+        if (!response.ok) {
+          throw new Error("Delete after download failed");
+        }
+      };
+
+      const runIndividualDownloads = async () => {
+        phase.textContent = "Downloading files individually";
+        setOverall(0, entries.length);
+
+        for (let index = 0; index < entries.length; index += 1) {
+          const entry = entries[index];
+          setCurrent(`Downloading ${entry.label}`, 0);
+          status.textContent = `Downloading ${entry.label} (${index + 1}/${entries.length})`;
+
+          const { blob, fileName } = await fetchWithProgress(entry.url, (value) => {
+            setCurrent(`Downloading ${entry.label}`, value);
+          });
+
+          triggerBrowserDownload(blob, fileName);
+          setOverall(index + 1, entries.length);
+        }
+
+        await maybeDeleteBatch();
+        phase.textContent = "Finished";
+        status.textContent = "All downloads completed.";
+        setCurrent("All files downloaded.", 100);
+      };
+
+      const runArchiveDownload = async () => {
+        phase.textContent = "Archiving selected files";
+        setOverall(0, Number(count.textContent.split("/")[1].trim()) || 0);
+
+        while (true) {
+          const response = await fetch(archiveStatusUrl);
+          if (!response.ok) {
+            throw new Error("Failed to read archive progress");
+          }
+
+          const payload = await response.json();
+          setOverall(payload.completed_files, payload.total_files);
+          status.textContent = payload.status_line;
+          setCurrent(payload.current_label, payload.current_percent);
+
+          if (payload.phase === "ready") {
+            phase.textContent = "Downloading archive";
+            const { blob, fileName } = await fetchWithProgress(archiveFileUrl, (value) => {
+              setCurrent("Downloading archive", value);
+              status.textContent = `Downloading archive (${value}%)`;
+            });
+            triggerBrowserDownload(blob, fileName);
+            await maybeDeleteBatch();
+            phase.textContent = "Finished";
+            status.textContent = "Archive downloaded.";
+            setCurrent("Archive complete.", 100);
+            setOverall(payload.total_files, payload.total_files);
+            return;
+          }
+
+          if (payload.phase === "failed") {
+            throw new Error(payload.error || "Archive build failed");
+          }
+
+          await new Promise((resolve) => window.setTimeout(resolve, 250));
+        }
+      };
+
+      const run = async () => {
+        try {
+          if (archiveStatusUrl && archiveFileUrl) {
+            await runArchiveDownload();
+          } else {
+            await runIndividualDownloads();
+          }
+        } catch (error) {
+          phase.textContent = "Failed";
+          status.textContent = error.message || "Batch action failed.";
+        }
+      };
+
+      run();
+    })();
+  </script>
+</body>
+</html>

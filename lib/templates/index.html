@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{ branding.title }}</title>
+    {% if let Some(favicon_url) = branding.favicon_url %}
+    <link rel="icon" href="{{ favicon_url }}">
+    {% endif %}
+    <script src="{{ routes.static_htmx_js }}"></script>
+    <link rel="stylesheet" href="{{ routes.static_styles_css }}">
+</head>
+<body>
+  <div class="app-shell">
+    <main class="content-shell">
+      <header class="app-header">
+        <div class="brand-row">
+          {% if let Some(logo_url) = branding.logo_url %}
+          <img src="{{ logo_url }}" alt="{{ branding.title }}" class="brand-logo">
+          {% endif %}
+          <div>
+            <p class="eyebrow">slash-files-rs</p>
+            <h1>{{ branding.title }}</h1>
+          </div>
+        </div>
+
+        {% if let Some(tagline) = branding.tagline %}
+        <p class="tagline">{{ tagline }}</p>
+        {% endif %}
+      </header>
+
+      <section id="content" class="content-panel" hx-get="{{ routes.browse }}" hx-trigger="load" hx-swap="innerHTML">
+        <div class="loading-state">Loading…</div>
+      </section>
+    </main>
+  </div>
+  <script>
+    (() => {
+      const syncBatchAction = (root) => {
+        root.querySelectorAll("[data-batch-action-select]").forEach((select) => {
+          const tray = select.closest("[data-batch-action-root]");
+          if (!tray) return;
+          const isDelete = select.value === "delete";
+          const deleteAfter = tray.querySelector("[data-delete-after]");
+          if (deleteAfter) {
+            deleteAfter.hidden = isDelete;
+          }
+        });
+      };
+
+      window.slashFilesRunBatchAction = (button) => {
+        const form = button.closest("#file-actions-form");
+        if (!form) return;
+
+        const action = form.querySelector("[data-batch-action-select]")?.value || "delete";
+        const batch = form.querySelector('input[name="batch"]')?.value || "";
+        const path = form.querySelector('input[name="path"]')?.value || "";
+        const query = form.querySelector('input[name="q"]')?.value || "";
+        const deleteAfter = form.querySelector('input[name="delete_after_download"]')?.checked;
+
+        if (action === "delete") {
+          htmx.ajax("POST", form.dataset.deleteUrl, {
+            source: button,
+            target: "#content",
+            swap: "innerHTML",
+            values: { path, q: query, batch }
+          });
+          return;
+        }
+
+        const params = new URLSearchParams({ batch });
+        if (action === "download-individual") {
+          params.set("mode", "individual");
+        } else if (action === "download-structured") {
+          params.set("mode", "archive");
+          params.set("structure", "preserve");
+        } else if (action === "download-flat") {
+          params.set("mode", "archive");
+          params.set("structure", "flat");
+        }
+
+        if (deleteAfter) {
+          params.set("delete_after", "1");
+        }
+
+        window.open(`${form.dataset.downloadUrl}?${params.toString()}`, "_blank", "noopener");
+      };
+
+      document.addEventListener("change", (event) => {
+        if (event.target.matches("[data-batch-action-select]")) {
+          syncBatchAction(document);
+        }
+      });
+
+      document.addEventListener("DOMContentLoaded", () => syncBatchAction(document));
+      document.body.addEventListener("htmx:afterSwap", () => syncBatchAction(document));
+    })();
+  </script>
+</body>
+</html>

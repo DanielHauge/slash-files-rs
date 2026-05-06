@@ -1,0 +1,273 @@
+use std::path::{Path, PathBuf};
+
+use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
+
+const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'?')
+    .add(b'[')
+    .add(b']')
+    .add(b'{')
+    .add(b'}');
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileServerConfig {
+    mount_path: String,
+    root_dir: PathBuf,
+    branding: Branding,
+    theme: Theme,
+    features: FeatureFlags,
+}
+
+impl FileServerConfig {
+    pub fn new(root_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            mount_path: "/files".to_string(),
+            root_dir: root_dir.into(),
+            branding: Branding::default(),
+            theme: Theme::default(),
+            features: FeatureFlags::default(),
+        }
+    }
+
+    pub fn mount_path(&self) -> &str {
+        &self.mount_path
+    }
+
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
+    }
+
+    pub fn branding(&self) -> &Branding {
+        &self.branding
+    }
+
+    pub fn theme(&self) -> &Theme {
+        &self.theme
+    }
+
+    pub fn features(&self) -> &FeatureFlags {
+        &self.features
+    }
+
+    pub fn route_paths(&self) -> RoutePaths {
+        RoutePaths::new(&self.mount_path)
+    }
+
+    pub fn with_mount_path(mut self, mount_path: impl Into<String>) -> Self {
+        self.mount_path = normalize_mount_path(&mount_path.into());
+        self
+    }
+
+    pub fn with_branding(mut self, branding: Branding) -> Self {
+        self.branding = branding;
+        self
+    }
+
+    pub fn with_theme(mut self, theme: Theme) -> Self {
+        self.theme = theme;
+        self
+    }
+
+    pub fn with_features(mut self, features: FeatureFlags) -> Self {
+        self.features = features;
+        self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Branding {
+    pub title: String,
+    pub tagline: Option<String>,
+    pub logo_url: Option<String>,
+    pub favicon_url: Option<String>,
+}
+
+impl Branding {
+    pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        self.title = title.into();
+        self
+    }
+
+    pub fn with_tagline(mut self, tagline: impl Into<String>) -> Self {
+        self.tagline = Some(tagline.into());
+        self
+    }
+
+    pub fn with_logo_url(mut self, logo_url: impl Into<String>) -> Self {
+        self.logo_url = Some(logo_url.into());
+        self
+    }
+
+    pub fn with_favicon_url(mut self, favicon_url: impl Into<String>) -> Self {
+        self.favicon_url = Some(favicon_url.into());
+        self
+    }
+}
+
+impl Default for Branding {
+    fn default() -> Self {
+        Self {
+            title: "Slash Files".to_string(),
+            tagline: Some("A polished, mountable file browser for Rust backends.".to_string()),
+            logo_url: None,
+            favicon_url: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Theme {
+    pub background: String,
+    pub surface: String,
+    pub surface_elevated: String,
+    pub text: String,
+    pub muted_text: String,
+    pub accent: String,
+    pub accent_text: String,
+    pub danger: String,
+    pub border: String,
+    pub radius: String,
+}
+
+impl Default for Theme {
+    fn default() -> Self {
+        Self {
+            background: "#0b1020".to_string(),
+            surface: "#121a2d".to_string(),
+            surface_elevated: "#1a2440".to_string(),
+            text: "#eef2ff".to_string(),
+            muted_text: "#94a3b8".to_string(),
+            accent: "#7c3aed".to_string(),
+            accent_text: "#f8fafc".to_string(),
+            danger: "#ef4444".to_string(),
+            border: "#23314f".to_string(),
+            radius: "18px".to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FeatureFlags {
+    pub enable_search: bool,
+    pub enable_preview: bool,
+    pub enable_delete: bool,
+    pub enable_download: bool,
+    pub enable_move: bool,
+    pub enable_batch_actions: bool,
+}
+
+impl Default for FeatureFlags {
+    fn default() -> Self {
+        Self {
+            enable_search: true,
+            enable_preview: true,
+            enable_delete: true,
+            enable_download: true,
+            enable_move: true,
+            enable_batch_actions: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoutePaths {
+    pub mount_path: String,
+    pub browse: String,
+    pub search: String,
+    pub preview: String,
+    pub raw: String,
+    pub delete_selected: String,
+    pub download_selected: String,
+    pub download_jobs: String,
+    pub move_selected: String,
+    pub static_htmx_js: String,
+    pub static_styles_css: String,
+}
+
+impl RoutePaths {
+    pub fn new(mount_path: &str) -> Self {
+        let mount_path = normalize_mount_path(mount_path);
+
+        Self {
+            browse: join_mount_path(&mount_path, "browse"),
+            search: join_mount_path(&mount_path, "search"),
+            preview: join_mount_path(&mount_path, "preview"),
+            raw: join_mount_path(&mount_path, "raw"),
+            delete_selected: join_mount_path(&mount_path, "delete-selected"),
+            download_selected: join_mount_path(&mount_path, "download-selected"),
+            download_jobs: join_mount_path(&mount_path, "download-selected/jobs"),
+            move_selected: join_mount_path(&mount_path, "move-selected"),
+            static_htmx_js: join_mount_path(&mount_path, "static/htmx.min.js"),
+            static_styles_css: join_mount_path(&mount_path, "static/styles.css"),
+            mount_path,
+        }
+    }
+
+    pub fn raw_file_url(&self, relative_path: &str) -> String {
+        if relative_path.is_empty() {
+            self.raw.clone()
+        } else {
+            let encoded_path = relative_path
+                .split('/')
+                .map(|segment| utf8_percent_encode(segment, PATH_SEGMENT_ENCODE_SET).to_string())
+                .collect::<Vec<_>>()
+                .join("/");
+
+            format!("{}/{}", self.raw, encoded_path)
+        }
+    }
+
+    pub fn download_job_status_url(&self, job_id: &str) -> String {
+        format!("{}/{job_id}/status", self.download_jobs)
+    }
+
+    pub fn download_job_file_url(&self, job_id: &str) -> String {
+        format!("{}/{job_id}/file", self.download_jobs)
+    }
+}
+
+fn normalize_mount_path(mount_path: &str) -> String {
+    let trimmed = mount_path.trim();
+
+    if trimmed.is_empty() || trimmed == "/" {
+        return "/".to_string();
+    }
+
+    let stripped = trimmed.trim_matches('/');
+    format!("/{stripped}")
+}
+
+fn join_mount_path(mount_path: &str, suffix: &str) -> String {
+    if mount_path == "/" {
+        format!("/{}", suffix.trim_start_matches('/'))
+    } else {
+        format!("{mount_path}/{}", suffix.trim_start_matches('/'))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FileServerConfig, RoutePaths};
+    use std::path::Path;
+
+    #[test]
+    fn normalizes_mount_path_variants() {
+        let config = FileServerConfig::new(".").with_mount_path("files/");
+
+        assert_eq!(config.mount_path(), "/files");
+        assert_eq!(config.root_dir(), Path::new("."));
+    }
+
+    #[test]
+    fn supports_root_mount_path() {
+        let routes = RoutePaths::new("/");
+
+        assert_eq!(routes.mount_path, "/");
+        assert_eq!(routes.browse, "/browse");
+        assert_eq!(routes.static_styles_css, "/static/styles.css");
+    }
+}
