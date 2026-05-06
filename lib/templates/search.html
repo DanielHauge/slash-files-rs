@@ -2,12 +2,29 @@
   <form id="file-actions-form"
         data-delete-url="{{ routes.delete_selected }}"
         data-download-url="{{ routes.download_selected }}"
+        data-move-url="{{ routes.move_selected }}"
         hx-target="#content"
         hx-swap="innerHTML">
-    <div class="panel-header">
-      <div>
-        <p class="eyebrow">Search</p>
-        <h3>Flatten the tree by filename</h3>
+    <div class="panel-header search-panel-header">
+      <div class="browse-header-copy">
+        {% if mount_options.len() > 1 %}
+        <div class="mount-switcher" aria-label="Mount points">
+          {% for mount_option in mount_options %}
+          <button class="mount-switch-button{% if mount_option.is_active %} mount-switch-button-active{% endif %}{% if !mount_option.is_available %} mount-switch-button-unavailable{% endif %}"
+                  type="button"
+                  title="{% if let Some(error_message) = mount_option.error_message %}{{ error_message }}{% else %}Mount ready{% endif %}"
+                  hx-get="{{ mount_option.switch_url }}"
+                  hx-target="#content"
+                  hx-swap="innerHTML swap:140ms">
+            {{ mount_option.name }}
+            {% if !mount_option.is_available %}
+            <span class="mount-switch-status">Unavailable</span>
+            {% endif %}
+          </button>
+          {% endfor %}
+        </div>
+        {% endif %}
+        <h3>{{ active_mount_name }}</h3>
       </div>
       <div class="toolbar-search">
         <input type="search"
@@ -24,42 +41,126 @@
     </div>
 
     <input type="hidden" name="path" value="{{ current_path }}">
+    <input type="hidden" name="mount" value="{{ current_mount_id }}">
     <input type="hidden" name="batch" value="{{ batch_serialized }}">
+    <input type="hidden" name="sort" value="{{ current_sort_key }}">
+    <input type="hidden" name="desc" value="{% if current_sort_desc %}1{% else %}0{% endif %}">
 
     {% if batch_entries.len() > 0 %}
-    <div class="batch-tray" data-batch-action-root>
+    <div class="batch-tray">
       <div class="batch-tray-header">
         <div class="batch-tray-copy">
           <span class="batch-count">{{ batch_entries.len() }} queued</span>
           <span class="batch-help">The batch persists while you move between search results and folders.</span>
         </div>
-        <div class="batch-actions-panel">
-          <select class="batch-action-select" name="batch_action" data-batch-action-select>
-            {% if features.enable_delete %}
-            <option value="delete">Delete batch</option>
-            {% endif %}
+        <div class="batch-actions-panel" data-batch-action-root>
+          <input type="hidden" value="" data-batch-action-input>
+          <input type="hidden" value="" data-download-mode-input>
+          <div class="batch-action-tabs" role="tablist" aria-label="Batch actions">
             {% if features.enable_download %}
-            <option value="download-individual">Download files individually</option>
-            <option value="download-structured">Download structured zip</option>
-            <option value="download-flat">Download flatten zip</option>
+            <button class="batch-action-tab"
+                    type="button"
+                    data-batch-action-tab="download">
+              Download
+            </button>
             {% endif %}
-          </select>
-          <label class="batch-delete-after" data-delete-after hidden>
-            <input type="checkbox" name="delete_after_download">
-            <span>Delete after successful download</span>
-          </label>
-          <button class="table-action"
-                  type="button"
-                  onclick="slashFilesRunBatchAction(this)">
-            Run batch action
-          </button>
+            {% if features.enable_delete %}
+            <button class="batch-action-tab"
+                    type="button"
+                    data-batch-action-tab="delete">
+              Delete
+            </button>
+            {% endif %}
+            {% if features.enable_move && move_target_options.len() > 0 %}
+            <button class="batch-action-tab"
+                    type="button"
+                    data-batch-action-tab="move">
+              Transfer
+            </button>
+            {% endif %}
+          </div>
+
+          <div class="batch-action-panels">
+            {% if features.enable_download %}
+            <div class="batch-action-panel" data-batch-panel="download" hidden>
+              <div class="batch-action-settings">
+                <div class="batch-download-modes" role="tablist" aria-label="Download modes">
+                  <button class="batch-download-mode"
+                          type="button"
+                          data-download-mode-tab="individual">
+                    Individual
+                  </button>
+                  <button class="batch-download-mode"
+                          type="button"
+                          data-download-mode-tab="flat">
+                    Zip flat
+                  </button>
+                  <button class="batch-download-mode"
+                          type="button"
+                          data-download-mode-tab="structured">
+                    Zip structured
+                  </button>
+                </div>
+                <label class="batch-delete-after">
+                  <input type="checkbox" name="delete_after_download">
+                  <span>Delete after successful download</span>
+                </label>
+              </div>
+              <div class="batch-action-submit">
+                <button class="table-action"
+                        type="button"
+                        data-batch-run-action="download"
+                        onclick="slashFilesRunBatchAction(this)">
+                  &#8681; Download batch
+                </button>
+              </div>
+            </div>
+            {% endif %}
+
+            {% if features.enable_delete %}
+            <div class="batch-action-panel" data-batch-panel="delete" hidden>
+              <div class="batch-action-settings"></div>
+              <div class="batch-action-submit">
+                <button class="table-action table-action-danger"
+                        type="button"
+                        data-batch-run-action="delete"
+                        onclick="slashFilesRunBatchAction(this)">
+                  &#128465; Delete batch
+                </button>
+              </div>
+            </div>
+            {% endif %}
+
+            {% if features.enable_move && move_target_options.len() > 0 %}
+            <div class="batch-action-panel" data-batch-panel="move" hidden>
+              <div class="batch-action-settings">
+                <label class="batch-move-target">
+                  <span>Transfer to</span>
+                  <select name="target_mount" data-target-mount-select>
+                    {% for move_target in move_target_options %}
+                    <option value="{{ move_target.id }}">{{ move_target.name }}</option>
+                    {% endfor %}
+                  </select>
+                </label>
+              </div>
+              <div class="batch-action-submit">
+                <button class="table-action"
+                        type="button"
+                        data-batch-run-action="move"
+                        onclick="slashFilesRunBatchAction(this)">
+                  &#8644; Start transfer
+                </button>
+              </div>
+            </div>
+            {% endif %}
+          </div>
         </div>
       </div>
       <div class="batch-chip-list">
         {% for batch_entry in batch_entries %}
         <button class="batch-chip"
                 type="button"
-                hx-get="{{ routes.search }}?path={{ current_path|urlencode }}&q={{ current_query|urlencode }}&selected={{ selected_relative_path|urlencode }}&batch={{ batch_serialized|urlencode }}&batch_remove={{ batch_entry.relative_path|urlencode }}"
+                hx-get="{{ routes.search }}?mount={{ current_mount_id|urlencode }}&path={{ current_path|urlencode }}&q={{ current_query|urlencode }}&selected={{ selected_relative_path|urlencode }}&batch={{ batch_serialized|urlencode }}&sort={{ current_sort_key|urlencode }}&desc={% if current_sort_desc %}1{% else %}0{% endif %}&batch_remove={{ batch_entry.relative_path|urlencode }}"
                 hx-target="#content"
                 hx-swap="innerHTML">
           <span>{{ batch_entry.display_path }}</span>
@@ -87,6 +188,20 @@
       {% else %}
       <span>Click rows to preview files or open folders. Batch actions stay queued separately.</span>
       {% endif %}
+    </div>
+    <div class="storage-meter" aria-label="Storage usage">
+      <div class="storage-meter-header">
+        <span class="storage-meter-title">Storage</span>
+        <span class="storage-meter-percent">{{ storage_usage.used_percent }}% used</span>
+      </div>
+      <div class="storage-meter-bar">
+        <span class="storage-meter-fill" style="width: {{ storage_usage.used_percent }}%;"></span>
+      </div>
+      <div class="storage-meter-meta">
+        <span><strong>Used</strong> {{ storage_usage.used_label }}</span>
+        <span><strong>Available</strong> {{ storage_usage.available_label }}</span>
+        <span><strong>Total</strong> {{ storage_usage.total_label }}</span>
+      </div>
     </div>
 
     {% if results.total_matches == 0 %}

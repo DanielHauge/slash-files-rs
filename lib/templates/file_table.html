@@ -1,10 +1,42 @@
 <table class="file-table">
   <thead>
     <tr>
-      <th>Batch</th>
-      <th>Name</th>
-      <th>Size</th>
-      <th>Modified</th>
+      <th>
+        <button class="table-header-action"
+                type="button"
+                hx-get="{{ batch_add_all_url }}"
+                hx-target="#content"
+                hx-swap="innerHTML">
+          Batch
+        </button>
+      </th>
+      <th>
+        <button class="table-header-action"
+                type="button"
+                hx-get="{{ sort_name_url }}"
+                hx-target="#content"
+                hx-swap="innerHTML">
+          Name{% if current_sort_key == "name" %} {% if current_sort_desc %}↓{% else %}↑{% endif %}{% endif %}
+        </button>
+      </th>
+      <th>
+        <button class="table-header-action"
+                type="button"
+                hx-get="{{ sort_size_url }}"
+                hx-target="#content"
+                hx-swap="innerHTML">
+          Size{% if current_sort_key == "size" %} {% if current_sort_desc %}↓{% else %}↑{% endif %}{% endif %}
+        </button>
+      </th>
+      <th>
+        <button class="table-header-action"
+                type="button"
+                hx-get="{{ sort_modified_url }}"
+                hx-target="#content"
+                hx-swap="innerHTML">
+          Modified{% if current_sort_key == "modified" %} {% if current_sort_desc %}↓{% else %}↑{% endif %}{% endif %}
+        </button>
+      </th>
       <th>Permissions</th>
       <th>Action</th>
     </tr>
@@ -13,20 +45,22 @@
     {% for entry in entries %}
     {% if entry.is_directory %}
     <tr class="file-row"
-        hx-get="{{ routes.browse }}?path={{ entry.relative_path|urlencode }}&batch={{ batch_serialized|urlencode }}"
+        data-row-kind="directory"
+        hx-get="{{ routes.browse }}?mount={{ current_mount_id|urlencode }}&path={{ entry.relative_path|urlencode }}&batch={{ batch_serialized|urlencode }}&sort={{ current_sort_key|urlencode }}&desc={% if current_sort_desc %}1{% else %}0{% endif %}"
         hx-target="#content"
-        hx-swap="innerHTML">
+        hx-swap="innerHTML swap:140ms">
     {% else %}
     <tr class="file-row{% if entry.relative_path == selected_relative_path %} file-row-selected{% endif %}"
-        hx-get="{% if current_query.is_empty() %}{{ routes.browse }}?path={{ current_path|urlencode }}&selected={{ entry.relative_path|urlencode }}&batch={{ batch_serialized|urlencode }}{% else %}{{ routes.search }}?path={{ current_path|urlencode }}&q={{ current_query|urlencode }}&selected={{ entry.relative_path|urlencode }}&batch={{ batch_serialized|urlencode }}{% endif %}"
+        data-row-kind="file"
+        hx-get="{% if current_query.is_empty() %}{{ routes.browse }}?mount={{ current_mount_id|urlencode }}&path={{ current_path|urlencode }}&selected={{ entry.relative_path|urlencode }}&batch={{ batch_serialized|urlencode }}&sort={{ current_sort_key|urlencode }}&desc={% if current_sort_desc %}1{% else %}0{% endif %}{% else %}{{ routes.search }}?mount={{ current_mount_id|urlencode }}&path={{ current_path|urlencode }}&q={{ current_query|urlencode }}&selected={{ entry.relative_path|urlencode }}&batch={{ batch_serialized|urlencode }}&sort={{ current_sort_key|urlencode }}&desc={% if current_sort_desc %}1{% else %}0{% endif %}{% endif %}"
         hx-target="#content"
-        hx-swap="innerHTML">
+        hx-swap="innerHTML swap:100ms">
     {% endif %}
       <td>
         <button class="batch-toggle{% if entry.in_batch %} batch-toggle-active{% endif %}"
                 type="button"
                 onclick="event.stopPropagation()"
-                hx-get="{% if current_query.is_empty() %}{{ routes.browse }}?path={{ current_path|urlencode }}&selected={{ selected_relative_path|urlencode }}&batch={{ batch_serialized|urlencode }}{% else %}{{ routes.search }}?path={{ current_path|urlencode }}&q={{ current_query|urlencode }}&selected={{ selected_relative_path|urlencode }}&batch={{ batch_serialized|urlencode }}{% endif %}{% if entry.in_batch %}&batch_remove={{ entry.relative_path|urlencode }}{% else %}&batch_add={{ entry.relative_path|urlencode }}{% endif %}"
+                hx-get="{% if current_query.is_empty() %}{{ routes.browse }}?mount={{ current_mount_id|urlencode }}&path={{ current_path|urlencode }}&selected={{ selected_relative_path|urlencode }}&batch={{ batch_serialized|urlencode }}&sort={{ current_sort_key|urlencode }}&desc={% if current_sort_desc %}1{% else %}0{% endif %}{% else %}{{ routes.search }}?mount={{ current_mount_id|urlencode }}&path={{ current_path|urlencode }}&q={{ current_query|urlencode }}&selected={{ selected_relative_path|urlencode }}&batch={{ batch_serialized|urlencode }}&sort={{ current_sort_key|urlencode }}&desc={% if current_sort_desc %}1{% else %}0{% endif %}{% endif %}{% if entry.in_batch %}&batch_remove={{ entry.relative_path|urlencode }}{% else %}&batch_add={{ entry.relative_path|urlencode }}{% endif %}"
                 hx-target="#content"
                 hx-swap="innerHTML"
                 aria-label="{% if entry.in_batch %}Remove from batch{% else %}Add to batch{% endif %}">
@@ -52,7 +86,7 @@
         {% else %}
         <div class="table-action-group">
           <a class="table-action"
-             href="{{ routes.raw_file_url(entry.relative_path) }}"
+             href="{{ routes.raw_file_url_for_mount(current_mount_id, entry.relative_path) }}"
              download
              onclick="event.stopPropagation()">
             Download

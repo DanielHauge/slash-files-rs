@@ -1,0 +1,48 @@
+<section class="panel-card panel-card-wide">
+  <div class="panel-header">
+    <div class="browse-header-copy">
+      {% if mount_options.len() > 1 %}
+      <div class="mount-switcher" aria-label="Mount points">
+        {% for mount_option in mount_options %}
+        <button class="mount-switch-button{% if mount_option.is_active %} mount-switch-button-active{% endif %}{% if !mount_option.is_available %} mount-switch-button-unavailable{% endif %}"
+                type="button"
+                title="{% if let Some(error_message) = mount_option.error_message %}{{ error_message }}{% else %}Mount ready{% endif %}"
+                hx-get="{{ mount_option.switch_url }}"
+                hx-target="#content"
+                hx-swap="innerHTML swap:140ms">
+          {{ mount_option.name }}
+          {% if !mount_option.is_available %}
+          <span class="mount-switch-status">Unavailable</span>
+          {% endif %}
+        </button>
+        {% endfor %}
+      </div>
+      {% endif %}
+      <h3>{{ active_mount_name }}</h3>
+    </div>
+  </div>
+
+  <div class="mount-unavailable-panel">
+    <p class="eyebrow">Mount unavailable</p>
+    <h3>{{ active_mount_name }} is not available right now</h3>
+    <p>{{ error_message }}</p>
+    <div class="table-action-group">
+      <button class="table-action"
+              type="button"
+              hx-get="{{ refresh_url }}"
+              hx-target="#content"
+              hx-swap="innerHTML">
+        Refresh mount
+      </button>
+      {% if let Some(back_url) = back_url %}
+      <button class="table-action table-action-secondary"
+              type="button"
+              hx-get="{{ back_url }}"
+              hx-target="#content"
+              hx-swap="innerHTML">
+        Go back
+      </button>
+      {% endif %}
+    </div>
+  </div>
+</section>

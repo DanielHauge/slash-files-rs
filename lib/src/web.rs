@@ -24,8 +24,8 @@ pub mod axum {
         FileServerConfig, FileService, FileServiceError, PreviewHandler, PreviewRegistry,
         PreviewRequest,
         templates::{
-            BrowseTemplate, DownloadProgressTemplate, HtmxJs, IndexTemplate, PanelTemplate,
-            PreviewTemplate, SearchTemplate, StylesCss,
+            BrowseTemplate, DownloadProgressTemplate, HtmxJs, IndexTemplate, MoveProgressTemplate,
+            MountUnavailableTemplate, PanelTemplate, PreviewTemplate, SearchTemplate, StylesCss,
         },
     };
     use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
@@ -35,7 +35,9 @@ pub mod axum {
         config: Arc<FileServerConfig>,
         preview_registry: Arc<PreviewRegistry>,
         archive_jobs: Arc<Mutex<HashMap<String, ArchiveJobState>>>,
+        move_jobs: Arc<Mutex<HashMap<String, MoveJobState>>>,
         next_archive_job_id: Arc<AtomicU64>,
+        next_move_job_id: Arc<AtomicU64>,
     }
 
     #[derive(Clone)]
@@ -50,7 +52,9 @@ pub mod axum {
                     config: Arc::new(config),
                     preview_registry: Arc::new(PreviewRegistry::new()),
                     archive_jobs: Arc::new(Mutex::new(HashMap::new())),
+                    move_jobs: Arc::new(Mutex::new(HashMap::new())),
                     next_archive_job_id: Arc::new(AtomicU64::new(1)),
+                    next_move_job_id: Arc::new(AtomicU64::new(1)),
                 },
             }
         }
@@ -78,9 +82,14 @@ pub mod axum {
                 .route(&routes.browse, get(browse))
                 .route(&routes.delete_selected, post(delete_selected))
                 .route(&routes.download_selected, get(download_selected))
+                .route(&routes.move_selected, get(move_selected))
                 .route(
                     &format!("{}/{{job_id}}/status", routes.download_jobs),
                     get(download_job_status),
+                )
+                .route(
+                    &format!("{}/{{job_id}}/status", routes.move_jobs),
+                    get(move_job_status),
                 )
                 .route(
                     &format!("{}/{{job_id}}/file", routes.download_jobs),
@@ -95,14 +104,42 @@ pub mod axum {
         }
     }
 
-    async fn index(State(state): State<AppState>) -> Html<String> {
+    #[derive(Debug, Default, Deserialize)]
+    struct IndexParams {
+        mount: Option<String>,
+        path: Option<String>,
+        q: Option<String>,
+        sort: Option<String>,
+        desc: Option<String>,
+    }
+
+    async fn index(
+        State(state): State<AppState>,
+        Query(params): Query<IndexParams>,
+    ) -> Html<String> {
         let routes = state.config.route_paths();
+        let table_sort = parse_table_sort(params.sort.as_deref(), params.desc.as_deref())
+            .unwrap_or(TableSort {
+                key: None,
+                desc: false,
+            });
+        let initial_content_url = table_state_url(
+            &routes,
+            params.mount.as_deref().unwrap_or_default(),
+            params.path.as_deref().unwrap_or_default(),
+            params.q.as_deref().unwrap_or_default(),
+            "",
+            &[],
+            table_sort,
+            &[],
+        );
 
         Html(
             IndexTemplate {
                 branding: state.config.branding(),
                 theme: state.config.theme(),
                 routes: &routes,
+                initial_content_url: &initial_content_url,
             }
             .to_string(),
         )
@@ -110,41 +147,61 @@ pub mod axum {
 
     #[derive(Debug, Default, Deserialize)]
     struct BrowseParams {
+        mount: Option<String>,
         path: Option<String>,
         selected: Option<String>,
         batch: Option<String>,
         batch_add: Option<String>,
+        batch_add_many: Option<String>,
         batch_remove: Option<String>,
+        sort: Option<String>,
+        desc: Option<String>,
     }
 
     #[derive(Debug, Default, Deserialize)]
     struct SearchParams {
+        mount: Option<String>,
         q: Option<String>,
         path: Option<String>,
         selected: Option<String>,
         batch: Option<String>,
         batch_add: Option<String>,
+        batch_add_many: Option<String>,
         batch_remove: Option<String>,
+        sort: Option<String>,
+        desc: Option<String>,
     }
 
     #[derive(Debug, Default)]
     struct DeleteSelectedForm {
+        mount: Option<String>,
         path: Option<String>,
         q: Option<String>,
         batch: Option<String>,
+        sort: Option<String>,
+        desc: Option<String>,
     }
 
     #[derive(Debug, Default, Deserialize)]
     struct FilePathParams {
+        mount: Option<String>,
         path: Option<String>,
     }
 
     #[derive(Debug, Default, Deserialize)]
     struct DownloadSelectedParams {
+        mount: Option<String>,
         batch: Option<String>,
         mode: Option<String>,
         structure: Option<String>,
         delete_after: Option<String>,
+    }
+
+    #[derive(Debug, Default, Deserialize)]
+    struct MoveSelectedParams {
+        mount: Option<String>,
+        target_mount: Option<String>,
+        batch: Option<String>,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,6 +209,19 @@ pub mod axum {
         Individual,
         ArchivePreserve,
         ArchiveFlat,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum TableSortKey {
+        Name,
+        Size,
+        Modified,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct TableSort {
+        key: Option<TableSortKey>,
+        desc: bool,
     }
 
     #[derive(Clone, Debug)]
@@ -184,27 +254,81 @@ pub mod axum {
         error: Option<String>,
     }
 
+    #[derive(Clone, Debug)]
+    struct MoveJobState {
+        phase: MoveJobPhase,
+        total_items: usize,
+        completed_items: usize,
+        current_path: Option<String>,
+        error: Option<String>,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum MoveJobPhase {
+        Queued,
+        Moving,
+        Ready,
+        Failed,
+    }
+
+    #[derive(Debug, Serialize)]
+    struct MoveJobStatusPayload {
+        phase: &'static str,
+        total_items: usize,
+        completed_items: usize,
+        current_label: String,
+        current_percent: u8,
+        status_line: String,
+        error: Option<String>,
+    }
+
     async fn browse(State(state): State<AppState>, Query(params): Query<BrowseParams>) -> Response {
         let routes = state.config.route_paths();
 
-        match file_service_response(state.config.as_ref()).and_then(|service| {
-            let batch_paths = apply_batch_mutation(
-                params.batch.as_deref(),
-                params.batch_add.as_deref(),
-                params.batch_remove.as_deref(),
-            )?;
+        match selected_mount(state.config.as_ref(), params.mount.as_deref()).and_then(|mount| {
+            let service = match file_service_response(mount) {
+                Ok(service) => service,
+                Err(FileServiceError::InvalidRoot(_)) => {
+                    return render_mount_unavailable_view(
+                        state.config.as_ref(),
+                        &routes,
+                        mount,
+                        "",
+                        params.path.as_deref().unwrap_or_default(),
+                        parse_table_sort(params.sort.as_deref(), params.desc.as_deref()).unwrap_or(
+                            TableSort {
+                                key: None,
+                                desc: false,
+                            },
+                        ),
+                    );
+                }
+                Err(error) => return Err(error),
+            };
+            {
+                let table_sort = parse_table_sort(params.sort.as_deref(), params.desc.as_deref())?;
+                let batch_paths = apply_batch_mutation(
+                    params.batch.as_deref(),
+                    params.batch_add.as_deref(),
+                    params.batch_add_many.as_deref(),
+                    params.batch_remove.as_deref(),
+                )?;
 
-            render_browse_view(
-                &service,
-                &routes,
-                state.preview_registry.as_ref(),
-                state.config.features(),
-                params.path.as_deref().unwrap_or_default(),
-                "",
-                params.selected.as_deref().unwrap_or_default(),
-                &batch_paths,
-                None,
-            )
+                render_browse_view(
+                    &service,
+                    &routes,
+                    state.preview_registry.as_ref(),
+                    state.config.as_ref(),
+                    mount,
+                    state.config.features(),
+                    params.path.as_deref().unwrap_or_default(),
+                    "",
+                    params.selected.as_deref().unwrap_or_default(),
+                    table_sort,
+                    &batch_paths,
+                    None,
+                )
+            }
         }) {
             Ok(response) => response,
             Err(error) => error_response("Browse", "Unable to load directory", &error),
@@ -215,39 +339,70 @@ pub mod axum {
         let routes = state.config.route_paths();
         let current_path = params.path.as_deref().unwrap_or_default();
 
-        match file_service_response(state.config.as_ref()).and_then(|service| {
+        match selected_mount(state.config.as_ref(), params.mount.as_deref()).and_then(|mount| {
             let query = params.q.as_deref().unwrap_or_default();
-            let batch_paths = apply_batch_mutation(
-                params.batch.as_deref(),
-                params.batch_add.as_deref(),
-                params.batch_remove.as_deref(),
-            )?;
+            let table_sort =
+                parse_table_sort(params.sort.as_deref(), params.desc.as_deref()).unwrap_or(
+                    TableSort {
+                        key: None,
+                        desc: false,
+                    },
+                );
+            let service = match file_service_response(mount) {
+                Ok(service) => service,
+                Err(FileServiceError::InvalidRoot(_)) => {
+                    return render_mount_unavailable_view(
+                        state.config.as_ref(),
+                        &routes,
+                        mount,
+                        query,
+                        current_path,
+                        table_sort,
+                    );
+                }
+                Err(error) => return Err(error),
+            };
+            {
+                let table_sort = parse_table_sort(params.sort.as_deref(), params.desc.as_deref())?;
+                let batch_paths = apply_batch_mutation(
+                    params.batch.as_deref(),
+                    params.batch_add.as_deref(),
+                    params.batch_add_many.as_deref(),
+                    params.batch_remove.as_deref(),
+                )?;
 
-            if query.trim().is_empty() {
-                return render_browse_view(
+                if query.trim().is_empty() {
+                    return render_browse_view(
+                        &service,
+                        &routes,
+                        state.preview_registry.as_ref(),
+                        state.config.as_ref(),
+                        mount,
+                        state.config.features(),
+                        current_path,
+                        "",
+                        params.selected.as_deref().unwrap_or_default(),
+                        table_sort,
+                        &batch_paths,
+                        None,
+                    );
+                }
+
+                render_search_view(
                     &service,
                     &routes,
                     state.preview_registry.as_ref(),
+                    state.config.as_ref(),
+                    mount,
                     state.config.features(),
                     current_path,
-                    "",
+                    query,
                     params.selected.as_deref().unwrap_or_default(),
+                    table_sort,
                     &batch_paths,
                     None,
-                );
+                )
             }
-
-            render_search_view(
-                &service,
-                &routes,
-                state.preview_registry.as_ref(),
-                state.config.features(),
-                current_path,
-                query,
-                params.selected.as_deref().unwrap_or_default(),
-                &batch_paths,
-                None,
-            )
         }) {
             Ok(response) => response,
             Err(error) => error_response("Search", "Unable to search files", &error),
@@ -262,44 +417,53 @@ pub mod axum {
         let routes = state.config.route_paths();
         let current_path = form.path.as_deref().unwrap_or_default();
 
-        match file_service_response(state.config.as_ref()).and_then(|service| {
-            let batch_paths = parse_batch_paths(form.batch.as_deref())?;
-            let summary = service.delete_entries(&batch_paths)?;
-            let notice = if summary.deleted_count == 0 {
-                "No items selected for deletion.".to_string()
-            } else if summary.deleted_count == 1 {
-                "Deleted 1 item.".to_string()
-            } else {
-                format!("Deleted {} items.", summary.deleted_count)
-            };
+        match selected_mount(state.config.as_ref(), form.mount.as_deref()).and_then(|mount| {
+            file_service_response(mount).and_then(|service| {
+                let batch_paths = parse_batch_paths(form.batch.as_deref())?;
+                let table_sort = parse_table_sort(form.sort.as_deref(), form.desc.as_deref())?;
+                let summary = service.delete_entries(&batch_paths)?;
+                let notice = if summary.deleted_count == 0 {
+                    "No items selected for deletion.".to_string()
+                } else if summary.deleted_count == 1 {
+                    "Deleted 1 item.".to_string()
+                } else {
+                    format!("Deleted {} items.", summary.deleted_count)
+                };
 
-            let query = form.q.as_deref().unwrap_or_default();
+                let query = form.q.as_deref().unwrap_or_default();
 
-            if query.trim().is_empty() {
-                return render_browse_view(
+                if query.trim().is_empty() {
+                    return render_browse_view(
+                        &service,
+                        &routes,
+                        state.preview_registry.as_ref(),
+                        state.config.as_ref(),
+                        mount,
+                        state.config.features(),
+                        current_path,
+                        "",
+                        "",
+                        table_sort,
+                        &[],
+                        Some(notice.as_str()),
+                    );
+                }
+
+                render_search_view(
                     &service,
                     &routes,
                     state.preview_registry.as_ref(),
+                    state.config.as_ref(),
+                    mount,
                     state.config.features(),
                     current_path,
+                    query,
                     "",
-                    "",
+                    table_sort,
                     &[],
                     Some(notice.as_str()),
-                );
-            }
-
-            render_search_view(
-                &service,
-                &routes,
-                state.preview_registry.as_ref(),
-                state.config.features(),
-                current_path,
-                query,
-                "",
-                &[],
-                Some(notice.as_str()),
-            )
+                )
+            })
         }) {
             Ok(response) => response,
             Err(error) => error_response("Delete", "Unable to delete selection", &error),
@@ -312,29 +476,35 @@ pub mod axum {
     ) -> Response {
         let routes = state.config.route_paths();
 
-        match file_service_response(state.config.as_ref()).and_then(|service| {
-            let requested_path = params.path.as_deref().unwrap_or_default();
-            let asset = service.file_asset(requested_path)?;
-            let request = PreviewRequest {
-                relative_path: asset.relative_path.clone(),
-                file_name: asset.file_name.clone(),
-                extension: asset.extension.clone(),
-                mime_type: asset.mime_type.clone(),
-                raw_url: routes.raw_file_url(&asset.relative_path),
-                text_excerpt: if is_textish(&asset.mime_type, asset.extension.as_deref()) {
-                    Some(service.read_text_excerpt(&asset, 64 * 1024)?)
-                } else {
-                    None
-                },
-            };
-            let document = state.preview_registry.render(&request);
-            let html = PreviewTemplate {
-                preview: &document,
-                close_url: &routes.mount_path,
-            }
-            .to_string();
+        match selected_mount(state.config.as_ref(), params.mount.as_deref()).and_then(|mount| {
+            file_service_response(mount).and_then(|service| {
+                let requested_path = params.path.as_deref().unwrap_or_default();
+                let asset = service.file_asset(requested_path)?;
+                let request = PreviewRequest {
+                    relative_path: asset.relative_path.clone(),
+                    file_name: asset.file_name.clone(),
+                    extension: asset.extension.clone(),
+                    mime_type: asset.mime_type.clone(),
+                    raw_url: routes.raw_file_url_for_mount(&mount.id, &asset.relative_path),
+                    text_excerpt: if is_textish(&asset.mime_type, asset.extension.as_deref()) {
+                        Some(service.read_text_excerpt(&asset, 64 * 1024)?)
+                    } else {
+                        None
+                    },
+                };
+                let document = state.preview_registry.render(&request);
+                let html = PreviewTemplate {
+                    preview: &document,
+                    close_url: &format!(
+                        "{}?mount={}",
+                        routes.mount_path,
+                        urlencoding::encode(&mount.id)
+                    ),
+                }
+                .to_string();
 
-            Ok(Html(html).into_response())
+                Ok(Html(html).into_response())
+            })
         }) {
             Ok(response) => response,
             Err(error) => error_response("Preview", "Unable to render preview", &error),
@@ -347,72 +517,135 @@ pub mod axum {
     ) -> Response {
         let routes = state.config.route_paths();
 
-        match file_service_response(state.config.as_ref()).and_then(|service| {
-            let batch_paths = parse_batch_paths(params.batch.as_deref())?;
-            let assets = service.collect_download_assets(&batch_paths)?;
-            let batch_serialized = serialize_batch_paths(&batch_paths);
-            let delete_after_download = parse_bool_flag(params.delete_after.as_deref());
+        match selected_mount(state.config.as_ref(), params.mount.as_deref()).and_then(|mount| {
+            file_service_response(mount).and_then(|service| {
+                let batch_paths = parse_batch_paths(params.batch.as_deref())?;
+                let assets = service.collect_download_assets(&batch_paths)?;
+                let batch_serialized = serialize_batch_paths(&batch_paths);
+                let delete_after_download = parse_bool_flag(params.delete_after.as_deref());
 
-            let download_mode =
-                parse_download_mode(params.mode.as_deref(), params.structure.as_deref())?;
+                let download_mode =
+                    parse_download_mode(params.mode.as_deref(), params.structure.as_deref())?;
 
-            match download_mode {
-                DownloadMode::Individual => {
-                    let entries = assets
-                        .iter()
-                        .map(|asset| crate::DownloadLauncherEntry {
-                            relative_path: format!("/{}", asset.relative_path),
-                            download_url: routes.raw_file_url(&asset.relative_path),
-                        })
-                        .collect::<Vec<_>>();
+                match download_mode {
+                    DownloadMode::Individual => {
+                        let entries = assets
+                            .iter()
+                            .map(|asset| crate::DownloadLauncherEntry {
+                                relative_path: format!("/{}", asset.relative_path),
+                                download_url: routes
+                                    .raw_file_url_for_mount(&mount.id, &asset.relative_path),
+                            })
+                            .collect::<Vec<_>>();
 
-                    let html = DownloadProgressTemplate {
-                        branding: state.config.branding(),
-                        routes: &routes,
-                        entries: &entries,
-                        batch_serialized: &batch_serialized,
-                        mode_label: "Downloading files individually",
-                        total_files: entries.len(),
-                        delete_after_download,
-                        archive_job_status_url: None,
-                        archive_job_file_url: None,
+                        let html = DownloadProgressTemplate {
+                            branding: state.config.branding(),
+                            routes: &routes,
+                            entries: &entries,
+                            current_mount_id: &mount.id,
+                            batch_serialized: &batch_serialized,
+                            mode_label: "Downloading files individually",
+                            total_files: entries.len(),
+                            delete_after_download,
+                            archive_job_status_url: None,
+                            archive_job_file_url: None,
+                        }
+                        .to_string();
+
+                        Ok(Html(html).into_response())
                     }
-                    .to_string();
+                    DownloadMode::ArchivePreserve | DownloadMode::ArchiveFlat => {
+                        let layout = match download_mode {
+                            DownloadMode::ArchivePreserve => ArchiveLayout::PreservePaths,
+                            DownloadMode::ArchiveFlat => ArchiveLayout::Flatten,
+                            DownloadMode::Individual => unreachable!(),
+                        };
+                        let job_id = start_archive_job(&state, assets, layout);
+                        let status_url = routes.download_job_status_url(&job_id);
+                        let file_url = routes.download_job_file_url(&job_id);
 
-                    Ok(Html(html).into_response())
-                }
-                DownloadMode::ArchivePreserve | DownloadMode::ArchiveFlat => {
-                    let layout = match download_mode {
-                        DownloadMode::ArchivePreserve => ArchiveLayout::PreservePaths,
-                        DownloadMode::ArchiveFlat => ArchiveLayout::Flatten,
-                        DownloadMode::Individual => unreachable!(),
-                    };
-                    let job_id = start_archive_job(&state, assets, layout);
-                    let status_url = routes.download_job_status_url(&job_id);
-                    let file_url = routes.download_job_file_url(&job_id);
+                        let html = DownloadProgressTemplate {
+                            branding: state.config.branding(),
+                            routes: &routes,
+                            entries: &[],
+                            current_mount_id: &mount.id,
+                            batch_serialized: &batch_serialized,
+                            mode_label: match layout {
+                                ArchiveLayout::PreservePaths => "Preparing structured archive",
+                                ArchiveLayout::Flatten => "Preparing flat archive",
+                            },
+                            total_files: archive_job_total_files(&state, &job_id),
+                            delete_after_download,
+                            archive_job_status_url: Some(&status_url),
+                            archive_job_file_url: Some(&file_url),
+                        }
+                        .to_string();
 
-                    let html = DownloadProgressTemplate {
-                        branding: state.config.branding(),
-                        routes: &routes,
-                        entries: &[],
-                        batch_serialized: &batch_serialized,
-                        mode_label: match layout {
-                            ArchiveLayout::PreservePaths => "Preparing structured archive",
-                            ArchiveLayout::Flatten => "Preparing flat archive",
-                        },
-                        total_files: archive_job_total_files(&state, &job_id),
-                        delete_after_download,
-                        archive_job_status_url: Some(&status_url),
-                        archive_job_file_url: Some(&file_url),
+                        Ok(Html(html).into_response())
                     }
-                    .to_string();
-
-                    Ok(Html(html).into_response())
                 }
-            }
+            })
         }) {
             Ok(response) => response,
             Err(error) => error_response("Download", "Unable to prepare batch download", &error),
+        }
+    }
+
+    async fn move_selected(
+        State(state): State<AppState>,
+        Query(params): Query<MoveSelectedParams>,
+    ) -> Response {
+        let routes = state.config.route_paths();
+
+        match selected_mount(state.config.as_ref(), params.mount.as_deref()).and_then(
+            |source_mount| {
+                let target_mount = selected_target_mount(
+                    state.config.as_ref(),
+                    source_mount,
+                    params.target_mount.as_deref(),
+                )?;
+                let source_service = file_service_response(source_mount)?;
+                let target_service = file_service_response(target_mount)?;
+                let batch_paths = parse_batch_paths(params.batch.as_deref())?;
+                let batch_entries = build_batch_entries(&source_service, &batch_paths);
+                let total_items =
+                    source_service.move_operation_count_to(&batch_paths, &target_service)?;
+                let job_id = start_move_job(
+                    &state,
+                    source_service,
+                    target_service,
+                    batch_paths,
+                    total_items,
+                );
+                let status_url = routes.move_job_status_url(&job_id);
+                let target_mount_url = shell_state_url(
+                    &routes,
+                    &target_mount.id,
+                    &common_parent_path(&batch_entries),
+                    "",
+                    TableSort {
+                        key: None,
+                        desc: false,
+                    },
+                );
+
+                let html = MoveProgressTemplate {
+                    branding: state.config.branding(),
+                    routes: &routes,
+                    entries: &batch_entries,
+                    source_mount_name: &source_mount.name,
+                    target_mount_name: &target_mount.name,
+                    total_items,
+                    move_job_status_url: &status_url,
+                    target_mount_url: &target_mount_url,
+                }
+                .to_string();
+
+                Ok(Html(html).into_response())
+            },
+        ) {
+            Ok(response) => response,
+            Err(error) => error_response("Move", "Unable to prepare batch move", &error),
         }
     }
 
@@ -452,28 +685,45 @@ pub mod axum {
         response
     }
 
-    async fn raw_file(State(state): State<AppState>, AxumPath(path): AxumPath<String>) -> Response {
-        match file_service_response(state.config.as_ref()).and_then(|service| {
-            let asset = service.file_asset(&path)?;
-            let bytes = std::fs::read(&asset.absolute_path)?;
-            let content_length = bytes.len();
+    async fn move_job_status(
+        State(state): State<AppState>,
+        AxumPath(job_id): AxumPath<String>,
+    ) -> Response {
+        let Some(payload) = move_job_payload(&state, &job_id) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
 
-            let mut response = Response::new(Body::from(bytes));
-            response.headers_mut().insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_str(&asset.mime_type)
-                    .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
-            );
-            response.headers_mut().insert(
-                header::CONTENT_DISPOSITION,
-                content_disposition_header(&asset.file_name),
-            );
-            response.headers_mut().insert(
-                header::CONTENT_LENGTH,
-                HeaderValue::from_str(&content_length.to_string())
-                    .unwrap_or_else(|_| HeaderValue::from_static("0")),
-            );
-            Ok(response)
+        Json(payload).into_response()
+    }
+
+    async fn raw_file(
+        State(state): State<AppState>,
+        AxumPath(path): AxumPath<String>,
+        Query(params): Query<FilePathParams>,
+    ) -> Response {
+        match selected_mount(state.config.as_ref(), params.mount.as_deref()).and_then(|mount| {
+            file_service_response(mount).and_then(|service| {
+                let asset = service.file_asset(&path)?;
+                let bytes = std::fs::read(&asset.absolute_path)?;
+                let content_length = bytes.len();
+
+                let mut response = Response::new(Body::from(bytes));
+                response.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_str(&asset.mime_type)
+                        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+                );
+                response.headers_mut().insert(
+                    header::CONTENT_DISPOSITION,
+                    content_disposition_header(&asset.file_name),
+                );
+                response.headers_mut().insert(
+                    header::CONTENT_LENGTH,
+                    HeaderValue::from_str(&content_length.to_string())
+                        .unwrap_or_else(|_| HeaderValue::from_static("0")),
+                );
+                Ok(response)
+            })
         }) {
             Ok(response) => response,
             Err(error) => error_response("Preview", "Unable to load file", &error),
@@ -500,8 +750,50 @@ pub mod axum {
         )
     }
 
-    fn file_service_response(config: &FileServerConfig) -> Result<FileService, FileServiceError> {
-        FileService::new(config.root_dir().to_path_buf())
+    fn selected_mount<'a>(
+        config: &'a FileServerConfig,
+        mount_id: Option<&str>,
+    ) -> Result<&'a crate::FileMount, FileServiceError> {
+        match mount_id.filter(|id| !id.is_empty()) {
+            Some(id) => config
+                .mount(id)
+                .ok_or_else(|| FileServiceError::invalid_path(format!("Unknown mount '{id}'."))),
+            None => Ok(config.default_mount()),
+        }
+    }
+
+    fn selected_target_mount<'a>(
+        config: &'a FileServerConfig,
+        source_mount: &crate::FileMount,
+        target_mount_id: Option<&str>,
+    ) -> Result<&'a crate::FileMount, FileServiceError> {
+        let Some(target_id) = target_mount_id.filter(|id| !id.is_empty()) else {
+            return Err(FileServiceError::invalid_path(
+                "Select a destination mount for the move.",
+            ));
+        };
+        let target_mount = config.mount(target_id).ok_or_else(|| {
+            FileServiceError::invalid_path(format!("Unknown mount '{target_id}'."))
+        })?;
+
+        if target_mount.id == source_mount.id {
+            return Err(FileServiceError::invalid_path(
+                "Select a different destination mount.",
+            ));
+        }
+
+        if !mount_is_available(target_mount) {
+            return Err(FileServiceError::invalid_path(format!(
+                "Mount '{}' is unavailable.",
+                target_mount.name
+            )));
+        }
+
+        Ok(target_mount)
+    }
+
+    fn file_service_response(mount: &crate::FileMount) -> Result<FileService, FileServiceError> {
+        FileService::new(mount.root_dir.clone())
     }
 
     fn error_response(eyebrow: &str, title: &str, error: &FileServiceError) -> Response {
@@ -510,6 +802,7 @@ pub mod axum {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
             FileServiceError::InvalidPath(_)
+            | FileServiceError::AlreadyExists(_)
             | FileServiceError::NotADirectory(_)
             | FileServiceError::NotAFile(_)
             | FileServiceError::OutsideRoot(_) => StatusCode::BAD_REQUEST,
@@ -530,36 +823,139 @@ pub mod axum {
             .into_response()
     }
 
+    fn render_mount_unavailable_view(
+        config: &FileServerConfig,
+        routes: &crate::RoutePaths,
+        mount: &crate::FileMount,
+        current_query: &str,
+        current_path: &str,
+        table_sort: TableSort,
+    ) -> Result<Response, FileServiceError> {
+        let mount_options = build_mount_options(config, routes, current_query, table_sort, &mount.id);
+        let refresh_url = table_state_url(
+            routes,
+            &mount.id,
+            current_path,
+            current_query,
+            "",
+            &[],
+            table_sort,
+            &[],
+        );
+        let back_url = build_available_back_url(config, routes, &mount.id, current_query, table_sort);
+        let error_message = FileServiceError::InvalidRoot(mount.root_dir.clone()).to_string();
+        let html = MountUnavailableTemplate {
+            mount_options: &mount_options,
+            active_mount_name: &mount.name,
+            error_message: &error_message,
+            refresh_url: &refresh_url,
+            back_url: back_url.as_deref(),
+        }
+        .to_string();
+
+        Ok(Html(html).into_response())
+    }
+
     fn render_browse_view(
         service: &FileService,
         routes: &crate::RoutePaths,
         preview_registry: &PreviewRegistry,
+        config: &FileServerConfig,
+        mount: &crate::FileMount,
         features: &crate::FeatureFlags,
         current_path: &str,
         current_query: &str,
         selected_relative_path: &str,
+        table_sort: TableSort,
         batch_paths: &[String],
         action_notice: Option<&str>,
     ) -> Result<Response, FileServiceError> {
         let mut listing = service.list_dir(current_path)?;
+        sort_entries(&mut listing.entries, table_sort);
         mark_batch_membership(&mut listing.entries, batch_paths);
+        let storage_usage = service.storage_usage()?;
         let batch_serialized = serialize_batch_paths(batch_paths);
         let batch_entries = build_batch_entries(service, batch_paths);
+        let mount_options =
+            build_mount_options(config, routes, current_query, table_sort, &mount.id);
+        let move_target_options = build_move_target_options(config, &mount.id);
+        let sort_key = table_sort.key.map(table_sort_key_name).unwrap_or_default();
+        let batch_add_all_url = table_state_url(
+            routes,
+            &mount.id,
+            &listing.current_path,
+            current_query,
+            selected_relative_path,
+            batch_paths,
+            table_sort,
+            &[("batch_add_many", serialize_entry_paths(&listing.entries))],
+        );
+        let sort_name_url = sort_toggle_url(
+            routes,
+            &mount.id,
+            &listing.current_path,
+            current_query,
+            selected_relative_path,
+            batch_paths,
+            table_sort,
+            TableSortKey::Name,
+        );
+        let sort_size_url = sort_toggle_url(
+            routes,
+            &mount.id,
+            &listing.current_path,
+            current_query,
+            selected_relative_path,
+            batch_paths,
+            table_sort,
+            TableSortKey::Size,
+        );
+        let sort_modified_url = sort_toggle_url(
+            routes,
+            &mount.id,
+            &listing.current_path,
+            current_query,
+            selected_relative_path,
+            batch_paths,
+            table_sort,
+            TableSortKey::Modified,
+        );
         let preview_html = render_selected_preview(
             service,
             preview_registry,
             routes,
+            &mount.id,
             &listing.entries,
             selected_relative_path,
-            &close_preview_url(routes, &listing.current_path, current_query, batch_paths),
+            &table_state_url(
+                routes,
+                &mount.id,
+                &listing.current_path,
+                current_query,
+                "",
+                batch_paths,
+                table_sort,
+                &[],
+            ),
         )?;
         let html = BrowseTemplate {
             listing: &listing,
             entries: &listing.entries,
             batch_entries: &batch_entries,
             batch_serialized: &batch_serialized,
+            mount_options: &mount_options,
+            move_target_options: &move_target_options,
+            active_mount_name: &mount.name,
+            current_mount_id: &mount.id,
+            batch_add_all_url: &batch_add_all_url,
             current_path: &listing.current_path,
             current_query,
+            current_sort_key: sort_key,
+            current_sort_desc: table_sort.desc,
+            sort_name_url: &sort_name_url,
+            sort_size_url: &sort_size_url,
+            sort_modified_url: &sort_modified_url,
+            storage_usage: &storage_usage,
             selected_relative_path,
             action_notice,
             preview_html: preview_html.as_deref(),
@@ -575,32 +971,102 @@ pub mod axum {
         service: &FileService,
         routes: &crate::RoutePaths,
         preview_registry: &PreviewRegistry,
+        config: &FileServerConfig,
+        mount: &crate::FileMount,
         features: &crate::FeatureFlags,
         current_path: &str,
         current_query: &str,
         selected_relative_path: &str,
+        table_sort: TableSort,
         batch_paths: &[String],
         action_notice: Option<&str>,
     ) -> Result<Response, FileServiceError> {
         let mut results = service.search(current_query)?;
+        sort_entries(&mut results.entries, table_sort);
         mark_batch_membership(&mut results.entries, batch_paths);
+        let storage_usage = service.storage_usage()?;
         let batch_serialized = serialize_batch_paths(batch_paths);
         let batch_entries = build_batch_entries(service, batch_paths);
+        let mount_options =
+            build_mount_options(config, routes, current_query, table_sort, &mount.id);
+        let move_target_options = build_move_target_options(config, &mount.id);
+        let sort_key = table_sort.key.map(table_sort_key_name).unwrap_or_default();
+        let batch_add_all_url = table_state_url(
+            routes,
+            &mount.id,
+            current_path,
+            current_query,
+            selected_relative_path,
+            batch_paths,
+            table_sort,
+            &[("batch_add_many", serialize_entry_paths(&results.entries))],
+        );
+        let sort_name_url = sort_toggle_url(
+            routes,
+            &mount.id,
+            current_path,
+            current_query,
+            selected_relative_path,
+            batch_paths,
+            table_sort,
+            TableSortKey::Name,
+        );
+        let sort_size_url = sort_toggle_url(
+            routes,
+            &mount.id,
+            current_path,
+            current_query,
+            selected_relative_path,
+            batch_paths,
+            table_sort,
+            TableSortKey::Size,
+        );
+        let sort_modified_url = sort_toggle_url(
+            routes,
+            &mount.id,
+            current_path,
+            current_query,
+            selected_relative_path,
+            batch_paths,
+            table_sort,
+            TableSortKey::Modified,
+        );
         let preview_html = render_selected_preview(
             service,
             preview_registry,
             routes,
+            &mount.id,
             &results.entries,
             selected_relative_path,
-            &close_preview_url(routes, current_path, current_query, batch_paths),
+            &table_state_url(
+                routes,
+                &mount.id,
+                current_path,
+                current_query,
+                "",
+                batch_paths,
+                table_sort,
+                &[],
+            ),
         )?;
         let html = SearchTemplate {
             results: &results,
             entries: &results.entries,
             batch_entries: &batch_entries,
             batch_serialized: &batch_serialized,
+            mount_options: &mount_options,
+            move_target_options: &move_target_options,
+            active_mount_name: &mount.name,
+            current_mount_id: &mount.id,
             current_query,
             current_path,
+            batch_add_all_url: &batch_add_all_url,
+            current_sort_key: sort_key,
+            current_sort_desc: table_sort.desc,
+            sort_name_url: &sort_name_url,
+            sort_size_url: &sort_size_url,
+            sort_modified_url: &sort_modified_url,
+            storage_usage: &storage_usage,
             selected_relative_path,
             action_notice,
             preview_html: preview_html.as_deref(),
@@ -616,6 +1082,7 @@ pub mod axum {
         service: &FileService,
         preview_registry: &PreviewRegistry,
         routes: &crate::RoutePaths,
+        current_mount_id: &str,
         entries: &[crate::FileEntry],
         selected_relative_path: &str,
         close_url: &str,
@@ -637,7 +1104,7 @@ pub mod axum {
             file_name: asset.file_name.clone(),
             extension: asset.extension.clone(),
             mime_type: asset.mime_type.clone(),
-            raw_url: routes.raw_file_url(&asset.relative_path),
+            raw_url: routes.raw_file_url_for_mount(current_mount_id, &asset.relative_path),
             text_excerpt: if is_textish(&asset.mime_type, asset.extension.as_deref()) {
                 Some(service.read_text_excerpt(&asset, 64 * 1024)?)
             } else {
@@ -663,6 +1130,28 @@ pub mod axum {
 
     fn parse_bool_flag(value: Option<&str>) -> bool {
         matches!(value.map(str::trim), Some("1" | "true" | "on" | "yes"))
+    }
+
+    fn parse_table_sort(
+        sort: Option<&str>,
+        desc: Option<&str>,
+    ) -> Result<TableSort, FileServiceError> {
+        let key = match sort.unwrap_or_default().trim() {
+            "" => None,
+            "name" => Some(TableSortKey::Name),
+            "size" => Some(TableSortKey::Size),
+            "modified" => Some(TableSortKey::Modified),
+            invalid => {
+                return Err(FileServiceError::invalid_path(format!(
+                    "Unsupported sort '{invalid}'."
+                )));
+            }
+        };
+
+        Ok(TableSort {
+            key,
+            desc: parse_bool_flag(desc),
+        })
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -917,14 +1406,150 @@ pub mod axum {
             .unwrap_or(0)
     }
 
+    fn start_move_job(
+        state: &AppState,
+        source_service: FileService,
+        target_service: FileService,
+        batch_paths: Vec<String>,
+        total_items: usize,
+    ) -> String {
+        let job_id = format!(
+            "move-{}",
+            state.next_move_job_id.fetch_add(1, Ordering::Relaxed)
+        );
+
+        {
+            let mut jobs = state.move_jobs.lock().expect("move jobs poisoned");
+            jobs.insert(
+                job_id.clone(),
+                MoveJobState {
+                    phase: MoveJobPhase::Queued,
+                    total_items,
+                    completed_items: 0,
+                    current_path: None,
+                    error: None,
+                },
+            );
+        }
+
+        let jobs = Arc::clone(&state.move_jobs);
+        let task_job_id = job_id.clone();
+        tokio::spawn(async move {
+            update_move_job(&jobs, &task_job_id, |job| {
+                job.phase = MoveJobPhase::Moving;
+                job.current_path = None;
+            });
+
+            let result = source_service.move_entries_to(
+                &batch_paths,
+                &target_service,
+                |completed_items, total_items, relative_path| {
+                    update_move_job(&jobs, &task_job_id, |job| {
+                        job.phase = MoveJobPhase::Moving;
+                        job.completed_items = completed_items;
+                        job.total_items = total_items;
+                        job.current_path = Some(relative_path.to_string());
+                    });
+                },
+            );
+
+            match result {
+                Ok(_) => update_move_job(&jobs, &task_job_id, |job| {
+                    job.phase = MoveJobPhase::Ready;
+                    job.completed_items = job.total_items;
+                    job.current_path = None;
+                    job.error = None;
+                }),
+                Err(error) => update_move_job(&jobs, &task_job_id, |job| {
+                    job.phase = MoveJobPhase::Failed;
+                    job.current_path = None;
+                    job.error = Some(error.to_string());
+                }),
+            }
+        });
+
+        job_id
+    }
+
+    fn update_move_job(
+        jobs: &Arc<Mutex<HashMap<String, MoveJobState>>>,
+        job_id: &str,
+        update: impl FnOnce(&mut MoveJobState),
+    ) {
+        if let Some(job) = jobs.lock().expect("move jobs poisoned").get_mut(job_id) {
+            update(job);
+        }
+    }
+
+    fn move_job_payload(state: &AppState, job_id: &str) -> Option<MoveJobStatusPayload> {
+        let jobs = state.move_jobs.lock().expect("move jobs poisoned");
+        let job = jobs.get(job_id)?;
+        let total_items = job.total_items;
+        let completed_items = job.completed_items.min(total_items);
+        let progress_percent = if total_items == 0 {
+            100
+        } else {
+            ((completed_items * 100) / total_items) as u8
+        };
+
+        let (phase, current_label, status_line, current_percent) = match job.phase {
+            MoveJobPhase::Queued => (
+                "queued",
+                "Queued for move".to_string(),
+                "Waiting for move worker…".to_string(),
+                0,
+            ),
+            MoveJobPhase::Moving => {
+                let current = job
+                    .current_path
+                    .as_deref()
+                    .map(|path| format!("Moving item: /{path}"))
+                    .unwrap_or_else(|| "Moving selected items".to_string());
+                (
+                    "moving",
+                    current.clone(),
+                    format!("{current} {completed_items}/{total_items}"),
+                    progress_percent,
+                )
+            }
+            MoveJobPhase::Ready => (
+                "ready",
+                "Move complete".to_string(),
+                "All selected items were moved successfully.".to_string(),
+                100,
+            ),
+            MoveJobPhase::Failed => (
+                "failed",
+                "Move failed".to_string(),
+                job.error
+                    .clone()
+                    .unwrap_or_else(|| "Move job failed.".to_string()),
+                progress_percent,
+            ),
+        };
+
+        Some(MoveJobStatusPayload {
+            phase,
+            total_items,
+            completed_items,
+            current_label,
+            current_percent,
+            status_line,
+            error: job.error.clone(),
+        })
+    }
+
     fn parse_delete_selected_form(fields: Vec<(String, String)>) -> DeleteSelectedForm {
         let mut form = DeleteSelectedForm::default();
 
         for (key, value) in fields {
             match key.as_str() {
+                "mount" if !value.is_empty() => form.mount = Some(value),
                 "path" if !value.is_empty() => form.path = Some(value),
                 "q" if !value.is_empty() => form.q = Some(value),
                 "batch" if !value.is_empty() => form.batch = Some(value),
+                "sort" if !value.is_empty() => form.sort = Some(value),
+                "desc" if !value.is_empty() => form.desc = Some(value),
                 _ => {}
             }
         }
@@ -955,6 +1580,7 @@ pub mod axum {
     fn apply_batch_mutation(
         batch: Option<&str>,
         batch_add: Option<&str>,
+        batch_add_many: Option<&str>,
         batch_remove: Option<&str>,
     ) -> Result<Vec<String>, FileServiceError> {
         let mut batch_paths = parse_batch_paths(batch)?;
@@ -962,6 +1588,10 @@ pub mod axum {
         if let Some(batch_add) = batch_add.filter(|value| !value.is_empty()) {
             let normalized = normalize_relative_path(batch_add)?;
             batch_paths.push(normalized);
+        }
+
+        if let Some(batch_add_many) = batch_add_many.filter(|value| !value.is_empty()) {
+            batch_paths.extend(parse_batch_paths(Some(batch_add_many))?);
         }
 
         if let Some(batch_remove) = batch_remove.filter(|value| !value.is_empty()) {
@@ -1048,30 +1678,252 @@ pub mod axum {
             .collect()
     }
 
-    fn close_preview_url(
+    fn serialize_entry_paths(entries: &[crate::FileEntry]) -> String {
+        entries
+            .iter()
+            .map(|entry| entry.relative_path.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn build_mount_options(
+        config: &FileServerConfig,
         routes: &crate::RoutePaths,
+        current_query: &str,
+        table_sort: TableSort,
+        current_mount_id: &str,
+    ) -> Vec<crate::MountOption> {
+        config
+            .mounts()
+            .iter()
+            .map(|mount| {
+                let error_message = match FileService::new(mount.root_dir.clone()) {
+                    Ok(_) => None,
+                    Err(error) => Some(error.to_string()),
+                };
+
+                crate::MountOption {
+                    id: mount.id.clone(),
+                    name: mount.name.clone(),
+                    is_active: mount.id == current_mount_id,
+                    is_available: error_message.is_none(),
+                    error_message,
+                    switch_url: table_state_url(
+                        routes,
+                        &mount.id,
+                        "",
+                        current_query,
+                        "",
+                        &[],
+                        table_sort,
+                        &[],
+                    ),
+                }
+            })
+            .collect()
+    }
+
+    fn build_move_target_options(
+        config: &FileServerConfig,
+        current_mount_id: &str,
+    ) -> Vec<crate::MoveTargetOption> {
+        config
+            .mounts()
+            .iter()
+            .filter(|mount| mount.id != current_mount_id && mount_is_available(mount))
+            .map(|mount| crate::MoveTargetOption {
+                id: mount.id.clone(),
+                name: mount.name.clone(),
+            })
+            .collect()
+    }
+
+    fn build_available_back_url(
+        config: &FileServerConfig,
+        routes: &crate::RoutePaths,
+        current_mount_id: &str,
+        current_query: &str,
+        table_sort: TableSort,
+    ) -> Option<String> {
+        config
+            .mounts()
+            .iter()
+            .find(|mount| mount.id != current_mount_id && mount_is_available(mount))
+            .map(|mount| shell_state_url(routes, &mount.id, "", current_query, table_sort))
+    }
+
+    fn mount_is_available(mount: &crate::FileMount) -> bool {
+        FileService::new(mount.root_dir.clone()).is_ok()
+    }
+
+    fn common_parent_path(batch_entries: &[crate::BatchEntry]) -> String {
+        let mut paths = batch_entries
+            .iter()
+            .map(|entry| entry.relative_path.split('/').collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+
+        if paths.is_empty() {
+            return String::new();
+        }
+
+        let first = paths.remove(0);
+        let mut prefix_len = first.len();
+        for path in paths {
+            prefix_len = prefix_len.min(path.len());
+            for index in 0..prefix_len {
+                if first[index] != path[index] {
+                    prefix_len = index;
+                    break;
+                }
+            }
+        }
+
+        first[..prefix_len.saturating_sub(1)].join("/")
+    }
+
+    fn shell_state_url(
+        routes: &crate::RoutePaths,
+        current_mount_id: &str,
         current_path: &str,
         current_query: &str,
-        batch_paths: &[String],
+        table_sort: TableSort,
     ) -> String {
-        let batch = serialize_batch_paths(batch_paths);
+        let inner_url = table_state_url(
+            routes,
+            current_mount_id,
+            current_path,
+            current_query,
+            "",
+            &[],
+            table_sort,
+            &[],
+        );
 
-        if current_query.is_empty() {
-            format!(
-                "{}?path={}&batch={}",
-                routes.browse,
-                urlencoding::encode(current_path),
-                urlencoding::encode(&batch)
-            )
-        } else {
-            format!(
-                "{}?path={}&q={}&batch={}",
-                routes.search,
-                urlencoding::encode(current_path),
-                urlencoding::encode(current_query),
-                urlencoding::encode(&batch)
-            )
+        match inner_url.split_once('?') {
+            Some((_, query)) => format!("{}?{query}", routes.mount_path),
+            None => routes.mount_path.clone(),
         }
+    }
+
+    fn table_state_url(
+        routes: &crate::RoutePaths,
+        current_mount_id: &str,
+        current_path: &str,
+        current_query: &str,
+        selected_relative_path: &str,
+        batch_paths: &[String],
+        table_sort: TableSort,
+        extra_params: &[(&str, String)],
+    ) -> String {
+        let base_route = if current_query.is_empty() {
+            &routes.browse
+        } else {
+            &routes.search
+        };
+        let batch = serialize_batch_paths(batch_paths);
+        let mut params = vec![
+            ("mount", current_mount_id.to_string()),
+            ("path", current_path.to_string()),
+            ("batch", batch),
+        ];
+
+        if !current_query.is_empty() {
+            params.push(("q", current_query.to_string()));
+        }
+
+        if !selected_relative_path.is_empty() {
+            params.push(("selected", selected_relative_path.to_string()));
+        }
+
+        if let Some(sort_key) = table_sort.key {
+            params.push(("sort", table_sort_key_name(sort_key).to_string()));
+            if table_sort.desc {
+                params.push(("desc", "1".to_string()));
+            }
+        }
+
+        params.extend(
+            extra_params
+                .iter()
+                .map(|(key, value)| (*key, value.clone())),
+        );
+
+        let query = params
+            .into_iter()
+            .map(|(key, value)| format!("{key}={}", urlencoding::encode(&value)))
+            .collect::<Vec<_>>()
+            .join("&");
+
+        if query.is_empty() {
+            base_route.to_string()
+        } else {
+            format!("{base_route}?{query}")
+        }
+    }
+
+    fn sort_toggle_url(
+        routes: &crate::RoutePaths,
+        current_mount_id: &str,
+        current_path: &str,
+        current_query: &str,
+        selected_relative_path: &str,
+        batch_paths: &[String],
+        current_sort: TableSort,
+        requested_key: TableSortKey,
+    ) -> String {
+        let next_sort = TableSort {
+            key: Some(requested_key),
+            desc: current_sort.key == Some(requested_key) && !current_sort.desc,
+        };
+
+        table_state_url(
+            routes,
+            current_mount_id,
+            current_path,
+            current_query,
+            selected_relative_path,
+            batch_paths,
+            next_sort,
+            &[],
+        )
+    }
+
+    fn table_sort_key_name(key: TableSortKey) -> &'static str {
+        match key {
+            TableSortKey::Name => "name",
+            TableSortKey::Size => "size",
+            TableSortKey::Modified => "modified",
+        }
+    }
+
+    fn sort_entries(entries: &mut [crate::FileEntry], table_sort: TableSort) {
+        let Some(sort_key) = table_sort.key else {
+            return;
+        };
+
+        entries.sort_by(|left, right| {
+            let ordering = match sort_key {
+                TableSortKey::Name => left
+                    .name
+                    .to_lowercase()
+                    .cmp(&right.name.to_lowercase())
+                    .then_with(|| left.relative_path.cmp(&right.relative_path)),
+                TableSortKey::Size => left
+                    .size_bytes
+                    .cmp(&right.size_bytes)
+                    .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase())),
+                TableSortKey::Modified => left
+                    .modified_unix_seconds
+                    .cmp(&right.modified_unix_seconds)
+                    .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase())),
+            };
+
+            if table_sort.desc {
+                ordering.reverse()
+            } else {
+                ordering
+            }
+        });
     }
 
     fn is_textish(mime_type: &str, extension: Option<&str>) -> bool {

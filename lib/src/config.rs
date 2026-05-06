@@ -16,17 +16,42 @@ const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &CONTROLS
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileServerConfig {
     mount_path: String,
-    root_dir: PathBuf,
+    mounts: Vec<FileMount>,
     branding: Branding,
     theme: Theme,
     features: FeatureFlags,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileMount {
+    pub id: String,
+    pub name: String,
+    pub root_dir: PathBuf,
+}
+
+impl FileMount {
+    pub fn new(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        root_dir: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            root_dir: root_dir.into(),
+        }
+    }
 }
 
 impl FileServerConfig {
     pub fn new(root_dir: impl Into<PathBuf>) -> Self {
         Self {
             mount_path: "/files".to_string(),
-            root_dir: root_dir.into(),
+            mounts: vec![FileMount::new(
+                "default",
+                "Files and folders",
+                root_dir.into(),
+            )],
             branding: Branding::default(),
             theme: Theme::default(),
             features: FeatureFlags::default(),
@@ -38,7 +63,19 @@ impl FileServerConfig {
     }
 
     pub fn root_dir(&self) -> &Path {
-        &self.root_dir
+        &self.mounts[0].root_dir
+    }
+
+    pub fn mounts(&self) -> &[FileMount] {
+        &self.mounts
+    }
+
+    pub fn default_mount(&self) -> &FileMount {
+        &self.mounts[0]
+    }
+
+    pub fn mount(&self, mount_id: &str) -> Option<&FileMount> {
+        self.mounts.iter().find(|mount| mount.id == mount_id)
     }
 
     pub fn branding(&self) -> &Branding {
@@ -64,6 +101,20 @@ impl FileServerConfig {
 
     pub fn with_branding(mut self, branding: Branding) -> Self {
         self.branding = branding;
+        self
+    }
+
+    pub fn with_mounts(mut self, mounts: Vec<FileMount>) -> Self {
+        assert!(
+            !mounts.is_empty(),
+            "FileServerConfig requires at least one mount"
+        );
+        self.mounts = mounts;
+        self
+    }
+
+    pub fn with_mount(mut self, mount: FileMount) -> Self {
+        self.mounts.push(mount);
         self
     }
 
@@ -184,6 +235,7 @@ pub struct RoutePaths {
     pub download_selected: String,
     pub download_jobs: String,
     pub move_selected: String,
+    pub move_jobs: String,
     pub static_htmx_js: String,
     pub static_styles_css: String,
 }
@@ -201,6 +253,7 @@ impl RoutePaths {
             download_selected: join_mount_path(&mount_path, "download-selected"),
             download_jobs: join_mount_path(&mount_path, "download-selected/jobs"),
             move_selected: join_mount_path(&mount_path, "move-selected"),
+            move_jobs: join_mount_path(&mount_path, "move-selected/jobs"),
             static_htmx_js: join_mount_path(&mount_path, "static/htmx.min.js"),
             static_styles_css: join_mount_path(&mount_path, "static/styles.css"),
             mount_path,
@@ -208,6 +261,10 @@ impl RoutePaths {
     }
 
     pub fn raw_file_url(&self, relative_path: &str) -> String {
+        self.raw_file_url_for_mount("", relative_path)
+    }
+
+    pub fn raw_file_url_for_mount(&self, mount_id: &str, relative_path: &str) -> String {
         if relative_path.is_empty() {
             self.raw.clone()
         } else {
@@ -217,7 +274,12 @@ impl RoutePaths {
                 .collect::<Vec<_>>()
                 .join("/");
 
-            format!("{}/{}", self.raw, encoded_path)
+            let base = format!("{}/{}", self.raw, encoded_path);
+            if mount_id.is_empty() {
+                base
+            } else {
+                format!("{base}?mount={}", urlencoding::encode(mount_id))
+            }
         }
     }
 
@@ -227,6 +289,10 @@ impl RoutePaths {
 
     pub fn download_job_file_url(&self, job_id: &str) -> String {
         format!("{}/{job_id}/file", self.download_jobs)
+    }
+
+    pub fn move_job_status_url(&self, job_id: &str) -> String {
+        format!("{}/{job_id}/status", self.move_jobs)
     }
 }
 
@@ -251,7 +317,7 @@ fn join_mount_path(mount_path: &str, suffix: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{FileServerConfig, RoutePaths};
+    use super::{FileMount, FileServerConfig, RoutePaths};
     use std::path::Path;
 
     #[test]
@@ -260,6 +326,17 @@ mod tests {
 
         assert_eq!(config.mount_path(), "/files");
         assert_eq!(config.root_dir(), Path::new("."));
+    }
+
+    #[test]
+    fn supports_configuring_multiple_mounts() {
+        let config = FileServerConfig::new(".").with_mounts(vec![
+            FileMount::new("data", "Data", "."),
+            FileMount::new("archive", "Archive", "./server"),
+        ]);
+
+        assert_eq!(config.default_mount().id, "data");
+        assert_eq!(config.mount("archive").unwrap().name, "Archive");
     }
 
     #[test]

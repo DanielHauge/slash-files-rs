@@ -29,33 +29,96 @@
         {% endif %}
       </header>
 
-      <section id="content" class="content-panel" hx-get="{{ routes.browse }}" hx-trigger="load" hx-swap="innerHTML">
+      <section id="content" class="content-panel" hx-get="{{ initial_content_url }}" hx-trigger="load" hx-swap="innerHTML">
         <div class="loading-state">Loading…</div>
       </section>
     </main>
   </div>
   <script>
     (() => {
+      const flashClass = (element, className, duration = 380) => {
+        if (!element) return;
+        element.classList.remove(className);
+        void element.offsetWidth;
+        element.classList.add(className);
+        window.setTimeout(() => element.classList.remove(className), duration);
+      };
+
+      const content = document.getElementById("content");
+      let pendingTransition = "";
+      const markBreadcrumbTail = () => {
+        if (!content) return;
+        const crumbs = content.querySelectorAll(".path-crumb");
+        crumbs[crumbs.length - 1]?.classList.add("is-trailing-change");
+        content.querySelector(".path-count")?.classList.add("is-trailing-change");
+      };
+
+      const batchActionStorageKey = "slashFilesBatchActionTab";
+      const downloadModeStorageKey = "slashFilesDownloadMode";
+
       const syncBatchAction = (root) => {
-        root.querySelectorAll("[data-batch-action-select]").forEach((select) => {
-          const tray = select.closest("[data-batch-action-root]");
-          if (!tray) return;
-          const isDelete = select.value === "delete";
-          const deleteAfter = tray.querySelector("[data-delete-after]");
-          if (deleteAfter) {
-            deleteAfter.hidden = isDelete;
+        const trays = root?.matches?.("[data-batch-action-root]")
+          ? [root]
+          : Array.from(root.querySelectorAll("[data-batch-action-root]"));
+
+        trays.forEach((tray) => {
+          const actionInput = tray.querySelector("[data-batch-action-input]");
+          const downloadModeInput = tray.querySelector("[data-download-mode-input]");
+          const actionTabs = Array.from(tray.querySelectorAll("[data-batch-action-tab]"));
+          const downloadModeTabs = Array.from(tray.querySelectorAll("[data-download-mode-tab]"));
+
+          const availableActions = actionTabs.map((tab) => tab.dataset.batchActionTab);
+          const storedAction = window.sessionStorage.getItem(batchActionStorageKey);
+          const nextAction = [actionInput?.value, storedAction, availableActions[0]]
+            .find((value) => value && availableActions.includes(value));
+
+          if (actionInput && nextAction) {
+            actionInput.value = nextAction;
+            window.sessionStorage.setItem(batchActionStorageKey, nextAction);
           }
+
+          actionTabs.forEach((tab) => {
+            const isActive = tab.dataset.batchActionTab === nextAction;
+            tab.classList.toggle("batch-action-tab-active", isActive);
+            tab.setAttribute("aria-pressed", isActive ? "true" : "false");
+          });
+
+          tray.querySelectorAll("[data-batch-panel]").forEach((panel) => {
+            panel.hidden = panel.dataset.batchPanel !== nextAction;
+          });
+
+          const availableModes = downloadModeTabs.map((tab) => tab.dataset.downloadModeTab);
+          const storedMode = window.sessionStorage.getItem(downloadModeStorageKey);
+          const nextMode = [downloadModeInput?.value, storedMode, availableModes[0]]
+            .find((value) => value && availableModes.includes(value));
+
+          if (downloadModeInput && nextMode) {
+            downloadModeInput.value = nextMode;
+            window.sessionStorage.setItem(downloadModeStorageKey, nextMode);
+          }
+
+          downloadModeTabs.forEach((tab) => {
+            const isActive = tab.dataset.downloadModeTab === nextMode;
+            tab.classList.toggle("batch-download-mode-active", isActive);
+            tab.setAttribute("aria-pressed", isActive ? "true" : "false");
+          });
         });
       };
 
       window.slashFilesRunBatchAction = (button) => {
         const form = button.closest("#file-actions-form");
         if (!form) return;
+        flashClass(button, "is-pressed", 240);
 
-        const action = form.querySelector("[data-batch-action-select]")?.value || "delete";
+        const action = button.dataset.batchRunAction || form.querySelector("[data-batch-action-input]")?.value || "delete";
         const batch = form.querySelector('input[name="batch"]')?.value || "";
+        const mount = form.querySelector('input[name="mount"]')?.value || "";
+        const targetMount = form.querySelector('[data-target-mount-select]')?.value || "";
+        const downloadMode = form.querySelector("[data-download-mode-input]")?.value || "individual";
         const path = form.querySelector('input[name="path"]')?.value || "";
         const query = form.querySelector('input[name="q"]')?.value || "";
+        const sort = form.querySelector('input[name="sort"]')?.value || "";
+        const desc = form.querySelector('input[name="desc"]')?.value || "";
         const deleteAfter = form.querySelector('input[name="delete_after_download"]')?.checked;
 
         if (action === "delete") {
@@ -63,18 +126,21 @@
             source: button,
             target: "#content",
             swap: "innerHTML",
-            values: { path, q: query, batch }
+            values: { mount, path, q: query, batch, sort, desc }
           });
           return;
         }
 
         const params = new URLSearchParams({ batch });
-        if (action === "download-individual") {
+        if (mount) {
+          params.set("mount", mount);
+        }
+        if (action === "download" && downloadMode === "individual") {
           params.set("mode", "individual");
-        } else if (action === "download-structured") {
+        } else if (action === "download" && downloadMode === "structured") {
           params.set("mode", "archive");
           params.set("structure", "preserve");
-        } else if (action === "download-flat") {
+        } else if (action === "download" && downloadMode === "flat") {
           params.set("mode", "archive");
           params.set("structure", "flat");
         }
@@ -83,17 +149,111 @@
           params.set("delete_after", "1");
         }
 
-        window.open(`${form.dataset.downloadUrl}?${params.toString()}`, "_blank", "noopener");
+        const actionUrl = action === "move" ? form.dataset.moveUrl : form.dataset.downloadUrl;
+        if (action === "move") {
+          params.set("target_mount", targetMount);
+        }
+
+        window.open(`${actionUrl}?${params.toString()}`, "_blank", "noopener");
+        flashClass(form, "is-launching", 520);
       };
 
-      document.addEventListener("change", (event) => {
-        if (event.target.matches("[data-batch-action-select]")) {
-          syncBatchAction(document);
+      document.addEventListener("click", (event) => {
+        const interactive = event.target.closest(
+          ".batch-toggle, .batch-chip, .table-action, .table-header-action, .path-crumb, .preview-close, .mount-switch-button, .batch-action-tab, .batch-download-mode"
+        );
+        if (interactive) {
+          flashClass(interactive, "is-pressed", 240);
+        }
+
+        const actionTab = event.target.closest("[data-batch-action-tab]");
+        if (actionTab) {
+          const tray = actionTab.closest("[data-batch-action-root]");
+          tray?.querySelector("[data-batch-action-input]")?.setAttribute("value", actionTab.dataset.batchActionTab || "");
+          if (tray?.querySelector("[data-batch-action-input]")) {
+            tray.querySelector("[data-batch-action-input]").value = actionTab.dataset.batchActionTab || "";
+          }
+          syncBatchAction(tray || document);
+        }
+
+        const modeTab = event.target.closest("[data-download-mode-tab]");
+        if (modeTab) {
+          const tray = modeTab.closest("[data-batch-action-root]");
+          tray?.querySelector("[data-download-mode-input]")?.setAttribute("value", modeTab.dataset.downloadModeTab || "");
+          if (tray?.querySelector("[data-download-mode-input]")) {
+            tray.querySelector("[data-download-mode-input]").value = modeTab.dataset.downloadModeTab || "";
+          }
+          syncBatchAction(tray || document);
+        }
+
+        const row = event.target.closest(".file-row");
+        if (row && !event.target.closest(".batch-toggle, .table-action")) {
+          flashClass(row, "is-engaging", 320);
         }
       });
 
       document.addEventListener("DOMContentLoaded", () => syncBatchAction(document));
-      document.body.addEventListener("htmx:afterSwap", () => syncBatchAction(document));
+      document.body.addEventListener("htmx:beforeRequest", (event) => {
+        if (!content) return;
+
+        const trigger = event.detail.elt;
+        if (trigger?.closest(".preview-close")) {
+          pendingTransition = "preview-close";
+          content.querySelector(".workspace-split")?.classList.add("is-collapsing-preview");
+          content.querySelector("#preview-panel")?.classList.add("is-closing");
+          content.querySelector(".table-wrap")?.classList.add("is-expanding");
+        } else if (
+          trigger?.closest('.file-row[data-row-kind="directory"]') ||
+          trigger?.closest(".path-crumb") ||
+          trigger?.closest(".mount-switch-button")
+        ) {
+          pendingTransition = trigger?.closest(".mount-switch-button") ? "mount" : "directory";
+          content.querySelector(".workspace-split")?.classList.add("is-collapsing-preview");
+          content.querySelector(".table-wrap")?.classList.add("is-switching");
+          content.querySelector("#preview-panel")?.classList.add("is-closing");
+          if (pendingTransition === "mount") {
+            content.querySelector(".storage-meter")?.classList.add("is-switching");
+          }
+          markBreadcrumbTail();
+        } else if (trigger?.closest('.file-row[data-row-kind="file"]')) {
+          pendingTransition = "preview-open";
+          content.querySelector(".table-wrap")?.classList.add("is-preparing-preview");
+        } else if (trigger?.closest(".table-header-action")) {
+          pendingTransition = "sort";
+          content.querySelector(".table-wrap")?.classList.add("is-sorting");
+        } else {
+          pendingTransition = "";
+        }
+      });
+
+      document.body.addEventListener("htmx:afterSwap", (event) => {
+        syncBatchAction(document);
+        if (event.detail.target?.id === "content") {
+          if (pendingTransition === "directory" || pendingTransition === "mount") {
+            flashClass(content.querySelector(".table-wrap"), "animate-table-in", 320);
+            if (pendingTransition === "mount") {
+              flashClass(content.querySelector(".storage-meter"), "animate-table-settle", 240);
+            }
+            if (pendingTransition === "directory") {
+              const crumbs = content.querySelectorAll(".path-crumb");
+              flashClass(crumbs[crumbs.length - 1], "animate-breadcrumb-tail", 220);
+              flashClass(content.querySelector(".path-count"), "animate-breadcrumb-tail", 220);
+            }
+          } else if (pendingTransition === "preview-open") {
+            flashClass(content.querySelector("#preview-panel"), "animate-preview-in", 220);
+            flashClass(content.querySelector(".table-wrap"), "animate-table-settle", 180);
+          } else if (pendingTransition === "preview-close") {
+            flashClass(content.querySelector(".table-wrap"), "animate-table-expand", 180);
+          } else if (pendingTransition === "sort") {
+            flashClass(content.querySelector(".table-wrap"), "animate-sort-settle", 220);
+          }
+
+          pendingTransition = "";
+        }
+      });
+      document.body.addEventListener("htmx:responseError", () => {
+        pendingTransition = "";
+      });
     })();
   </script>
 </body>

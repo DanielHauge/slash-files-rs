@@ -14,6 +14,8 @@ pub struct FileEntry {
     pub kind: FileKind,
     pub is_directory: bool,
     pub in_batch: bool,
+    pub size_bytes: u64,
+    pub modified_unix_seconds: Option<u64>,
     pub size_label: String,
     pub modified_label: String,
     pub permissions_label: String,
@@ -52,4 +54,31 @@ pub struct BatchEntry {
 pub struct DownloadLauncherEntry {
     pub relative_path: String,
     pub download_url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StorageUsage {
+    pub used_bytes: u64,
+    pub available_bytes: u64,
+    pub total_bytes: u64,
+    pub used_percent: u8,
+    pub used_label: String,
+    pub available_label: String,
+    pub total_label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MountOption {
+    pub id: String,
+    pub name: String,
+    pub is_active: bool,
+    pub is_available: bool,
+    pub error_message: Option<String>,
+    pub switch_url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MoveTargetOption {
+    pub id: String,
+    pub name: String,
 }

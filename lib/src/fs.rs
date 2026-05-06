@@ -4,12 +4,13 @@ use std::{
     fs::{self, File, Metadata},
     io::{self, Read},
     path::{Component, Path, PathBuf},
-    time::SystemTime,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use mime_guess::MimeGuess;
 use time::{OffsetDateTime, macros::format_description};
 
+use crate::StorageUsage;
 use crate::model::{Breadcrumb, DirectoryListing, FileEntry, FileKind, SearchResults};
 
 const MODIFIED_FORMAT: &[time::format_description::FormatItem<'static>] =
@@ -20,6 +21,7 @@ const DEFAULT_SEARCH_LIMIT: usize = 200;
 pub enum FileServiceError {
     InvalidRoot(PathBuf),
     InvalidPath(String),
+    AlreadyExists(String),
     NotFound(String),
     NotADirectory(String),
     NotAFile(String),
@@ -44,6 +46,7 @@ impl fmt::Display for FileServiceError {
             Self::InvalidPath(path) => {
                 write!(f, "Path '{path}' is invalid. Relative child paths only.")
             }
+            Self::AlreadyExists(path) => write!(f, "Path '{path}' already exists."),
             Self::NotFound(path) => write!(f, "Path '{path}' was not found."),
             Self::NotADirectory(path) => write!(f, "Path '{path}' is not a directory."),
             Self::NotAFile(path) => write!(f, "Path '{path}' is not a file."),
@@ -81,6 +84,24 @@ pub struct FileAsset {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeleteSummary {
     pub deleted_count: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MoveSummary {
+    pub moved_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MoveOperationKind {
+    Directory,
+    File,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MoveOperation {
+    relative_path: String,
+    source_path: PathBuf,
+    kind: MoveOperationKind,
 }
 
 impl FileService {
@@ -148,6 +169,12 @@ impl FileService {
         Ok(classify_kind(&metadata))
     }
 
+    pub fn storage_usage(&self) -> Result<StorageUsage, FileServiceError> {
+        let total_bytes = fs2::total_space(&self.root_dir)?;
+        let available_bytes = fs2::available_space(&self.root_dir)?;
+        Ok(storage_usage_from_totals(total_bytes, available_bytes))
+    }
+
     pub fn delete_entries(
         &self,
         requested_paths: &[String],
@@ -168,6 +195,53 @@ impl FileService {
 
         Ok(DeleteSummary {
             deleted_count: retained_paths.len(),
+        })
+    }
+
+    pub fn move_operation_count_to(
+        &self,
+        requested_paths: &[String],
+        target: &FileService,
+    ) -> Result<usize, FileServiceError> {
+        let normalized_paths = normalize_requested_paths(requested_paths)?;
+        self.ensure_move_destinations_available(&normalized_paths, target)?;
+        Ok(self.collect_move_operations(&normalized_paths)?.len())
+    }
+
+    pub fn move_entries_to(
+        &self,
+        requested_paths: &[String],
+        target: &FileService,
+        mut on_progress: impl FnMut(usize, usize, &str),
+    ) -> Result<MoveSummary, FileServiceError> {
+        let normalized_paths = normalize_requested_paths(requested_paths)?;
+        self.ensure_move_destinations_available(&normalized_paths, target)?;
+        let operations = self.collect_move_operations(&normalized_paths)?;
+        let total_operations = operations.len();
+
+        for (index, operation) in operations.iter().enumerate() {
+            let destination_path = target.resolve_destination_path(&operation.relative_path)?;
+
+            match operation.kind {
+                MoveOperationKind::Directory => {
+                    fs::create_dir_all(&destination_path)?;
+                }
+                MoveOperationKind::File => {
+                    if let Some(parent) = destination_path.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::copy(&operation.source_path, &destination_path)?;
+                    fs::remove_file(&operation.source_path)?;
+                }
+            }
+
+            on_progress(index + 1, total_operations, &operation.relative_path);
+        }
+
+        self.cleanup_move_sources(&normalized_paths)?;
+
+        Ok(MoveSummary {
+            moved_count: total_operations,
         })
     }
 
@@ -326,6 +400,12 @@ impl FileService {
             is_directory: matches!(file_kind, FileKind::Directory),
             in_batch: false,
             kind: file_kind,
+            size_bytes: metadata.len(),
+            modified_unix_seconds: metadata
+                .modified()
+                .ok()
+                .and_then(|value| value.duration_since(UNIX_EPOCH).ok())
+                .map(|value| value.as_secs()),
             size_label: size_label(&metadata, file_kind),
             modified_label: modified_label(metadata.modified().ok()),
             permissions_label: permissions_label(&metadata),
@@ -374,6 +454,63 @@ impl FileService {
         )))
     }
 
+    fn collect_move_operations(
+        &self,
+        requested_paths: &[String],
+    ) -> Result<Vec<MoveOperation>, FileServiceError> {
+        let mut operations = Vec::new();
+
+        for relative_path in requested_paths {
+            self.collect_move_operations_from(relative_path, &mut operations)?;
+        }
+
+        Ok(operations)
+    }
+
+    fn collect_move_operations_from(
+        &self,
+        relative_path: &str,
+        operations: &mut Vec<MoveOperation>,
+    ) -> Result<(), FileServiceError> {
+        let resolved_path = self.resolve_existing_path(relative_path)?;
+        let metadata = fs::symlink_metadata(&resolved_path)?;
+
+        if metadata.is_dir() {
+            operations.push(MoveOperation {
+                relative_path: relative_path.to_string(),
+                source_path: resolved_path.clone(),
+                kind: MoveOperationKind::Directory,
+            });
+
+            let mut child_paths = fs::read_dir(&resolved_path)?
+                .map(|entry| {
+                    let entry = entry?;
+                    Ok(join_relative_path(relative_path, &entry.file_name()))
+                })
+                .collect::<Result<Vec<_>, io::Error>>()?;
+            child_paths.sort();
+
+            for child_relative_path in child_paths {
+                self.collect_move_operations_from(&child_relative_path, operations)?;
+            }
+
+            return Ok(());
+        }
+
+        if metadata.is_file() {
+            operations.push(MoveOperation {
+                relative_path: relative_path.to_string(),
+                source_path: resolved_path,
+                kind: MoveOperationKind::File,
+            });
+            return Ok(());
+        }
+
+        Err(FileServiceError::NotAFile(display_relative_path(
+            relative_path,
+        )))
+    }
+
     fn resolve_existing_path(&self, relative_path: &str) -> Result<PathBuf, FileServiceError> {
         let joined = if relative_path.is_empty() {
             self.root_dir.clone()
@@ -395,6 +532,58 @@ impl FileService {
         }
 
         Ok(canonical_path)
+    }
+
+    fn resolve_destination_path(&self, relative_path: &str) -> Result<PathBuf, FileServiceError> {
+        let sanitized = sanitize_relative_path(relative_path)?;
+        Ok(if sanitized.is_empty() {
+            self.root_dir.clone()
+        } else {
+            self.root_dir.join(sanitized)
+        })
+    }
+
+    fn ensure_move_destinations_available(
+        &self,
+        requested_paths: &[String],
+        target: &FileService,
+    ) -> Result<(), FileServiceError> {
+        if self.root_dir == target.root_dir {
+            return Err(FileServiceError::invalid_path(
+                "Select a different destination mount.",
+            ));
+        }
+
+        for relative_path in requested_paths {
+            let destination_path = target.resolve_destination_path(relative_path)?;
+            if destination_path.exists() {
+                return Err(FileServiceError::AlreadyExists(display_relative_path(
+                    relative_path,
+                )));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn cleanup_move_sources(&self, requested_paths: &[String]) -> Result<(), FileServiceError> {
+        let mut cleanup_paths = requested_paths.to_vec();
+        cleanup_paths.sort_by_key(|path| std::cmp::Reverse(path.matches('/').count()));
+
+        for relative_path in cleanup_paths {
+            let source_path = self.resolve_destination_path(&relative_path)?;
+            if !source_path.exists() {
+                continue;
+            }
+
+            if source_path.is_dir() {
+                fs::remove_dir_all(&source_path)?;
+            } else {
+                fs::remove_file(&source_path)?;
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -497,6 +686,26 @@ fn normalize_requested_paths(requested_paths: &[String]) -> Result<Vec<String>, 
     Ok(retained_paths)
 }
 
+fn storage_usage_from_totals(total_bytes: u64, available_bytes: u64) -> StorageUsage {
+    let available_bytes = available_bytes.min(total_bytes);
+    let used_bytes = total_bytes.saturating_sub(available_bytes);
+    let used_percent = if total_bytes == 0 {
+        0
+    } else {
+        ((used_bytes.saturating_mul(100)) / total_bytes) as u8
+    };
+
+    StorageUsage {
+        used_bytes,
+        available_bytes,
+        total_bytes,
+        used_percent,
+        used_label: format_byte_size(used_bytes),
+        available_label: format_byte_size(available_bytes),
+        total_label: format_byte_size(total_bytes),
+    }
+}
+
 fn classify_kind(metadata: &Metadata) -> FileKind {
     let file_type = metadata.file_type();
 
@@ -516,7 +725,11 @@ fn size_label(metadata: &Metadata, kind: FileKind) -> String {
         return "Folder".to_string();
     }
 
-    let size = metadata.len() as f64;
+    format_byte_size(metadata.len())
+}
+
+fn format_byte_size(bytes: u64) -> String {
+    let size = bytes as f64;
     let units = ["B", "KB", "MB", "GB", "TB"];
     let mut unit = 0;
     let mut value = size;
@@ -527,7 +740,7 @@ fn size_label(metadata: &Metadata, kind: FileKind) -> String {
     }
 
     if unit == 0 {
-        format!("{} {}", metadata.len(), units[unit])
+        format!("{bytes} {}", units[unit])
     } else {
         format!("{value:.1} {}", units[unit])
     }
@@ -660,6 +873,18 @@ mod tests {
     }
 
     #[test]
+    fn storage_usage_formats_labels_and_percent() {
+        let usage = super::storage_usage_from_totals(100, 35);
+
+        assert_eq!(usage.used_bytes, 65);
+        assert_eq!(usage.available_bytes, 35);
+        assert_eq!(usage.used_percent, 65);
+        assert_eq!(usage.used_label, "65 B");
+        assert_eq!(usage.available_label, "35 B");
+        assert_eq!(usage.total_label, "100 B");
+    }
+
+    #[test]
     fn collects_download_assets_from_files_and_directories_once() {
         let temp_dir = tempdir().unwrap();
         fs::create_dir_all(temp_dir.path().join("nested/child")).unwrap();
@@ -685,5 +910,49 @@ mod tests {
             relative_paths,
             vec!["nested/child/one.txt", "nested/two.txt", "root.txt"]
         );
+    }
+
+    #[test]
+    fn moves_file_to_other_root_preserving_relative_path() {
+        let source_dir = tempdir().unwrap();
+        let target_dir = tempdir().unwrap();
+        fs::create_dir_all(source_dir.path().join("lib/src")).unwrap();
+        fs::write(source_dir.path().join("lib/src/main.rs"), "fn main() {}\n").unwrap();
+
+        let source = FileService::new(source_dir.path()).unwrap();
+        let target = FileService::new(target_dir.path()).unwrap();
+
+        let summary = source
+            .move_entries_to(&["lib/src/main.rs".to_string()], &target, |_, _, _| {})
+            .unwrap();
+
+        assert_eq!(summary.moved_count, 1);
+        assert!(!source_dir.path().join("lib/src/main.rs").exists());
+        assert_eq!(
+            fs::read_to_string(target_dir.path().join("lib/src/main.rs")).unwrap(),
+            "fn main() {}\n"
+        );
+    }
+
+    #[test]
+    fn moves_directories_including_empty_children() {
+        let source_dir = tempdir().unwrap();
+        let target_dir = tempdir().unwrap();
+        fs::create_dir_all(source_dir.path().join("nested/child/empty")).unwrap();
+        fs::write(source_dir.path().join("nested/child/file.txt"), "hello").unwrap();
+
+        let source = FileService::new(source_dir.path()).unwrap();
+        let target = FileService::new(target_dir.path()).unwrap();
+
+        source
+            .move_entries_to(&["nested".to_string()], &target, |_, _, _| {})
+            .unwrap();
+
+        assert!(!source_dir.path().join("nested").exists());
+        assert_eq!(
+            fs::read_to_string(target_dir.path().join("nested/child/file.txt")).unwrap(),
+            "hello"
+        );
+        assert!(target_dir.path().join("nested/child/empty").is_dir());
     }
 }

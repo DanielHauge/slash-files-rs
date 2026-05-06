@@ -5,11 +5,11 @@ pub mod preview;
 pub mod templates;
 pub mod web;
 
-pub use config::{Branding, FeatureFlags, FileServerConfig, RoutePaths, Theme};
-pub use fs::{DeleteSummary, FileAsset, FileService, FileServiceError};
+pub use config::{Branding, FeatureFlags, FileMount, FileServerConfig, RoutePaths, Theme};
+pub use fs::{DeleteSummary, FileAsset, FileService, FileServiceError, MoveSummary};
 pub use model::{
     BatchEntry, Breadcrumb, DirectoryListing, DownloadLauncherEntry, FileEntry, FileKind,
-    SearchResults,
+    MountOption, MoveTargetOption, SearchResults, StorageUsage,
 };
 pub use preview::{PreviewDocument, PreviewHandler, PreviewRegistry, PreviewRequest};
 #[cfg(feature = "axum")]

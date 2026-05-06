@@ -2,7 +2,8 @@ use std::path::PathBuf;
 
 use axum::Router;
 use lib::{
-    Branding, FileServer, FileServerConfig, PreviewDocument, PreviewHandler, PreviewRequest, Theme,
+    Branding, FileMount, FileServer, FileServerConfig, PreviewDocument, PreviewHandler,
+    PreviewRequest, Theme,
 };
 
 struct RustPreviewHandler;
@@ -33,8 +34,21 @@ impl PreviewHandler for RustPreviewHandler {
 }
 
 fn build_file_server(root_dir: impl Into<PathBuf>) -> FileServer {
-    FileServer::new(
+    build_file_server_with_config(
         FileServerConfig::new(root_dir.into())
+            .with_mount_path("/files")
+            .with_branding(
+                Branding::default()
+                    .with_title("Slash Files Demo")
+                    .with_tagline("Axum-first today, portable core for more adapters later."),
+            )
+            .with_theme(Theme::default()),
+    )
+}
+
+fn build_file_server_with_config(config: FileServerConfig) -> FileServer {
+    FileServer::new(
+        config
             .with_mount_path("/files")
             .with_branding(
                 Branding::default()
@@ -50,6 +64,15 @@ fn build_app(root_dir: impl Into<PathBuf>) -> Router {
     Router::new().merge(build_file_server(root_dir).router())
 }
 
+fn build_multi_mount_app(mounts: Vec<FileMount>) -> Router {
+    Router::new().merge(
+        build_file_server_with_config(
+            FileServerConfig::new(mounts[0].root_dir.clone()).with_mounts(mounts),
+        )
+        .router(),
+    )
+}
+
 fn html_escape(input: &str) -> String {
     input
         .replace('&', "&amp;")
@@ -61,7 +84,11 @@ fn html_escape(input: &str) -> String {
 
 #[tokio::main]
 async fn main() {
-    let app = build_app(".");
+    let app = build_multi_mount_app(vec![
+        FileMount::new("data", "Data", "."),
+        FileMount::new("archive", "Archive", "./server"),
+        FileMount::new("bad", "Bad", "./server/nonexistent"),
+    ]);
 
     let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
     axum::serve(listener, app).await.unwrap();
@@ -75,12 +102,13 @@ mod tests {
         body::{Body, to_bytes},
         http::{Request, StatusCode},
     };
+    use std::time::Duration as StdDuration;
     use tempfile::tempdir;
     use tokio::time::{Duration, sleep};
     use tower::ServiceExt;
     use zip::ZipArchive;
 
-    use super::build_app;
+    use super::{FileMount, build_app, build_multi_mount_app};
 
     #[tokio::test]
     async fn custom_rust_preview_handler_is_used() {
@@ -159,7 +187,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn browse_page_exposes_merged_batch_action_controls() {
+    async fn browse_page_exposes_tabbed_batch_action_controls() {
         let temp_dir = tempdir().unwrap();
         fs::write(temp_dir.path().join("demo.txt"), "hello").unwrap();
 
@@ -178,11 +206,211 @@ mod tests {
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body = String::from_utf8(body.to_vec()).unwrap();
 
-        assert!(body.contains("Download files individually"));
-        assert!(body.contains("Download structured zip"));
-        assert!(body.contains("Download flatten zip"));
+        assert!(body.contains("Download"));
+        assert!(body.contains("Delete"));
+        assert!(body.contains("Individual"));
+        assert!(body.contains("Zip flat"));
+        assert!(body.contains("Zip structured"));
         assert!(body.contains("Delete after successful download"));
-        assert!(body.contains("Run batch action"));
+        assert!(body.contains("Download batch"));
+    }
+
+    #[tokio::test]
+    async fn browse_batch_header_can_add_all_visible_entries() {
+        let temp_dir = tempdir().unwrap();
+        fs::create_dir(temp_dir.path().join("folder")).unwrap();
+        fs::write(temp_dir.path().join("demo.txt"), "hello").unwrap();
+
+        let response = build_app(temp_dir.path())
+            .oneshot(
+                Request::builder()
+                    .uri("/files/browse?batch_add_many=folder%0Ademo.txt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+
+        assert!(body.contains("2 queued"));
+        assert!(body.contains("/folder/*"));
+        assert!(body.contains("/demo.txt"));
+    }
+
+    #[tokio::test]
+    async fn browse_can_sort_by_size_from_header() {
+        let temp_dir = tempdir().unwrap();
+        fs::write(temp_dir.path().join("small.txt"), "a").unwrap();
+        fs::write(temp_dir.path().join("big.txt"), "abcdef").unwrap();
+
+        let response = build_app(temp_dir.path())
+            .oneshot(
+                Request::builder()
+                    .uri("/files/browse?sort=size&desc=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+
+        assert!(body.find("big.txt").unwrap() < body.find("small.txt").unwrap());
+    }
+
+    #[tokio::test]
+    async fn browse_renders_storage_meter() {
+        let temp_dir = tempdir().unwrap();
+        fs::write(temp_dir.path().join("demo.txt"), "hello").unwrap();
+
+        let response = build_app(temp_dir.path())
+            .oneshot(
+                Request::builder()
+                    .uri("/files/browse")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+
+        assert!(body.contains("storage-meter"));
+        assert!(body.contains("Used"));
+        assert!(body.contains("Available"));
+        assert!(body.contains("Files and folders"));
+    }
+
+    #[tokio::test]
+    async fn browse_can_switch_between_named_mounts() {
+        let data_dir = tempdir().unwrap();
+        let archive_dir = tempdir().unwrap();
+        fs::write(data_dir.path().join("data.txt"), "data").unwrap();
+        fs::write(archive_dir.path().join("archive.txt"), "archive").unwrap();
+
+        let response = build_multi_mount_app(vec![
+            FileMount::new("data", "Data", data_dir.path()),
+            FileMount::new("archive", "Archive", archive_dir.path()),
+        ])
+        .oneshot(
+            Request::builder()
+                .uri("/files/browse?mount=archive")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+
+        assert!(body.contains("mount-switcher"));
+        assert!(body.contains("Data"));
+        assert!(body.contains("Archive"));
+        assert!(body.contains("archive.txt"));
+        assert!(!body.contains("data.txt"));
+        assert!(body.contains("mount=archive"));
+    }
+
+    #[tokio::test]
+    async fn unavailable_mount_renders_recovery_panel() {
+        let data_dir = tempdir().unwrap();
+        let missing_root = data_dir.path().join("offline");
+
+        let response = build_multi_mount_app(vec![
+            FileMount::new("data", "Data", data_dir.path()),
+            FileMount::new("offline", "Offline", &missing_root),
+        ])
+        .oneshot(
+            Request::builder()
+                .uri("/files/browse?mount=offline")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+
+        assert!(body.contains("Mount unavailable"));
+        assert!(body.contains("Refresh mount"));
+        assert!(body.contains("Go back"));
+        assert!(body.contains("mount-switch-button-unavailable"));
+        assert!(body.contains("Unavailable"));
+    }
+
+    #[tokio::test]
+    async fn multi_mount_batch_ui_offers_move_target_selector() {
+        let data_dir = tempdir().unwrap();
+        let archive_dir = tempdir().unwrap();
+        let missing_root = data_dir.path().join("offline");
+        fs::write(data_dir.path().join("demo.txt"), "data").unwrap();
+
+        let response = build_multi_mount_app(vec![
+            FileMount::new("data", "Data", data_dir.path()),
+            FileMount::new("archive", "Archive", archive_dir.path()),
+            FileMount::new("offline", "Offline", &missing_root),
+        ])
+        .oneshot(
+            Request::builder()
+                .uri("/files/browse?mount=data&batch=demo.txt")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+
+        assert!(body.contains("Transfer"));
+        assert!(body.contains("data-move-url=\"/files/move-selected\""));
+        assert!(body.contains("name=\"target_mount\""));
+        assert!(body.contains("<option value=\"archive\">Archive</option>"));
+        assert!(!body.contains("<option value=\"offline\">Offline</option>"));
+        assert!(body.contains("Start transfer"));
+    }
+
+    #[tokio::test]
+    async fn search_can_sort_by_modified_from_header() {
+        let temp_dir = tempdir().unwrap();
+        fs::write(temp_dir.path().join("older.txt"), "one").unwrap();
+        std::thread::sleep(StdDuration::from_secs(1));
+        fs::write(temp_dir.path().join("newer.txt"), "two").unwrap();
+
+        let response = build_app(temp_dir.path())
+            .oneshot(
+                Request::builder()
+                    .uri("/files/search?q=txt&sort=modified&desc=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+
+        assert!(body.find("newer.txt").unwrap() < body.find("older.txt").unwrap());
     }
 
     #[tokio::test]
@@ -331,6 +559,75 @@ mod tests {
         assert_eq!(names, vec!["demo (2).txt", "demo.txt"]);
     }
 
+    #[tokio::test]
+    async fn move_selected_transfers_batch_to_other_mount_with_same_relative_path() {
+        let data_dir = tempdir().unwrap();
+        let archive_dir = tempdir().unwrap();
+        fs::create_dir_all(data_dir.path().join("lib/src")).unwrap();
+        fs::write(data_dir.path().join("lib/src/main.rs"), "fn main() {}\n").unwrap();
+
+        let app = build_multi_mount_app(vec![
+            FileMount::new("data", "Data", data_dir.path()),
+            FileMount::new("archive", "Archive", archive_dir.path()),
+        ]);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/files/move-selected?mount=data&target_mount=archive&batch=lib%2Fsrc%2Fmain.rs")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        let status_url = extract_attr(&body, "data-move-status-url=\"");
+
+        wait_for_move_ready(app, &status_url).await;
+
+        assert!(!data_dir.path().join("lib/src/main.rs").exists());
+        assert_eq!(
+            fs::read_to_string(archive_dir.path().join("lib/src/main.rs")).unwrap(),
+            "fn main() {}\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn move_progress_links_back_to_styled_shell_at_destination_path() {
+        let data_dir = tempdir().unwrap();
+        let archive_dir = tempdir().unwrap();
+        fs::create_dir_all(data_dir.path().join("lib/src")).unwrap();
+        fs::write(data_dir.path().join("lib/src/main.rs"), "fn main() {}\n").unwrap();
+
+        let response = build_multi_mount_app(vec![
+            FileMount::new("data", "Data", data_dir.path()),
+            FileMount::new("archive", "Archive", archive_dir.path()),
+        ])
+        .oneshot(
+            Request::builder()
+                .uri("/files/move-selected?mount=data&target_mount=archive&batch=lib%2Fsrc%2Fmain.rs")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+
+        assert!(body.contains("href=\"/files?"));
+        assert!(body.contains("mount=archive"));
+        assert!(body.contains("path=lib%2Fsrc"));
+        assert!(!body.contains("href=\"/files/browse?"));
+    }
+
     fn extract_attr(body: &str, marker: &str) -> String {
         let start = body.find(marker).unwrap() + marker.len();
         let rest = &body[start..];
@@ -364,5 +661,33 @@ mod tests {
         }
 
         panic!("archive job did not become ready in time");
+    }
+
+    async fn wait_for_move_ready(app: axum::Router, status_url: &str) {
+        for _ in 0..20 {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(status_url)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), StatusCode::OK);
+
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let body = String::from_utf8(body.to_vec()).unwrap();
+
+            if body.contains("\"phase\":\"ready\"") {
+                return;
+            }
+
+            sleep(Duration::from_millis(25)).await;
+        }
+
+        panic!("move job did not become ready in time");
     }
 }

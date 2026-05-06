@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{ branding.title }} · Move batch</title>
+    {% if let Some(favicon_url) = branding.favicon_url %}
+    <link rel="icon" href="{{ favicon_url }}">
+    {% endif %}
+    <link rel="stylesheet" href="{{ routes.static_styles_css }}">
+</head>
+<body>
+  <div class="app-shell">
+    <main class="content-shell">
+      <section class="panel-card batch-progress-card" data-batch-move data-move-status-url="{{ move_job_status_url }}">
+        <p class="eyebrow">Batch action</p>
+        <h1>Moving to {{ target_mount_name }}</h1>
+        <p class="tagline">Selected files and folders are moving from {{ source_mount_name }} to {{ target_mount_name }} with their relative paths preserved.</p>
+
+        <div class="progress-block">
+          <div class="progress-header">
+            <span id="batch-progress-phase">Preparing…</span>
+            <span id="batch-progress-count">0 / {{ total_items }}</span>
+          </div>
+          <div class="progress-track">
+            <span id="batch-progress-overall-bar" class="progress-bar-fill"></span>
+          </div>
+        </div>
+
+        <div class="progress-block">
+          <div class="progress-header">
+            <span id="batch-progress-current-label">Waiting for the first item…</span>
+            <span id="batch-progress-current-percent">0%</span>
+          </div>
+          <div class="progress-track">
+            <span id="batch-progress-current-bar" class="progress-bar-fill progress-bar-fill-accent"></span>
+          </div>
+        </div>
+
+        <div id="batch-progress-status" class="action-notice">Starting move job…</div>
+
+        <div class="download-progress-list">
+          {% for entry in entries %}
+          <div class="download-progress-item">
+            <span>{{ entry.display_path }}</span>
+          </div>
+          {% endfor %}
+        </div>
+
+        <a class="table-action table-action-secondary" href="{{ target_mount_url }}">Open {{ target_mount_name }}</a>
+      </section>
+    </main>
+  </div>
+  <script>
+    (() => {
+      const root = document.querySelector("[data-batch-move]");
+      if (!root) return;
+
+      const moveStatusUrl = root.dataset.moveStatusUrl;
+      const overallBar = document.getElementById("batch-progress-overall-bar");
+      const currentBar = document.getElementById("batch-progress-current-bar");
+      const phase = document.getElementById("batch-progress-phase");
+      const count = document.getElementById("batch-progress-count");
+      const label = document.getElementById("batch-progress-current-label");
+      const percent = document.getElementById("batch-progress-current-percent");
+      const status = document.getElementById("batch-progress-status");
+
+      const setOverall = (done, total) => {
+        count.textContent = `${done} / ${total}`;
+        overallBar.style.width = `${total === 0 ? 0 : (done / total) * 100}%`;
+      };
+
+      const setCurrent = (text, value) => {
+        label.textContent = text;
+        percent.textContent = `${value}%`;
+        currentBar.style.width = `${value}%`;
+      };
+
+      const run = async () => {
+        try {
+          while (true) {
+            const response = await fetch(moveStatusUrl);
+            if (!response.ok) {
+              throw new Error("Failed to read move progress");
+            }
+
+            const payload = await response.json();
+            setOverall(payload.completed_items, payload.total_items);
+            setCurrent(payload.current_label, payload.current_percent);
+            status.textContent = payload.status_line;
+
+            if (payload.phase === "ready") {
+              phase.textContent = "Finished";
+              status.textContent = "All selected items were moved successfully.";
+              setCurrent("Move complete.", 100);
+              return;
+            }
+
+            if (payload.phase === "failed") {
+              throw new Error(payload.error || "Move job failed");
+            }
+
+            phase.textContent = "Moving selected items";
+            await new Promise((resolve) => window.setTimeout(resolve, 250));
+          }
+        } catch (error) {
+          phase.textContent = "Failed";
+          status.textContent = error.message || "Move job failed.";
+        }
+      };
+
+      run();
+    })();
+  </script>
+</body>
+</html>
