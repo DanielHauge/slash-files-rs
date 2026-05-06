@@ -355,6 +355,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn api_mounts_reports_availability() {
+        let data_dir = tempdir().unwrap();
+        let missing_root = data_dir.path().join("offline");
+
+        let response = build_multi_mount_app(vec![
+            FileMount::new("data", "Data", data_dir.path()),
+            FileMount::new("offline", "Offline", &missing_root),
+        ])
+        .oneshot(
+            Request::builder()
+                .uri("/files/api/mounts")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+
+        assert!(body.contains("\"id\":\"data\""));
+        assert!(body.contains("\"available\":true"));
+        assert!(body.contains("\"id\":\"offline\""));
+        assert!(body.contains("\"available\":false"));
+    }
+
+    #[tokio::test]
+    async fn api_entries_returns_listing_and_download_urls() {
+        let temp_dir = tempdir().unwrap();
+        fs::create_dir_all(temp_dir.path().join("nested")).unwrap();
+        fs::write(temp_dir.path().join("nested/demo.txt"), "hello").unwrap();
+
+        let response = build_multi_mount_app(vec![FileMount::new("data", "Data", temp_dir.path())])
+            .oneshot(
+                Request::builder()
+                    .uri("/files/api/entries?mount=data&path=nested")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+
+        assert!(body.contains("\"mount_id\":\"data\""));
+        assert!(body.contains("\"current_path\":\"nested\""));
+        assert!(body.contains("\"relative_path\":\"nested/demo.txt\""));
+        assert!(body.contains("/files/raw/nested/demo.txt?mount=data"));
+    }
+
+    #[tokio::test]
     async fn multi_mount_batch_ui_offers_move_target_selector() {
         let data_dir = tempdir().unwrap();
         let archive_dir = tempdir().unwrap();
@@ -595,6 +649,69 @@ mod tests {
             fs::read_to_string(archive_dir.path().join("lib/src/main.rs")).unwrap(),
             "fn main() {}\n"
         );
+    }
+
+    #[tokio::test]
+    async fn api_download_can_launch_archive_job() {
+        let temp_dir = tempdir().unwrap();
+        fs::create_dir_all(temp_dir.path().join("nested")).unwrap();
+        fs::write(temp_dir.path().join("nested/demo.txt"), "hello").unwrap();
+
+        let response = build_multi_mount_app(vec![FileMount::new("data", "Data", temp_dir.path())])
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/files/api/download-selected")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"mount":"data","paths":["nested"],"mode":"archive","structure":"preserve"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+
+        assert!(body.contains("\"mode\":\"archive-preserve\""));
+        assert!(body.contains("\"job_id\":\"job-"));
+        assert!(body.contains("/files/download-selected/jobs/job-"));
+    }
+
+    #[tokio::test]
+    async fn api_move_returns_job_status_url() {
+        let data_dir = tempdir().unwrap();
+        let archive_dir = tempdir().unwrap();
+        fs::create_dir_all(data_dir.path().join("nested")).unwrap();
+        fs::write(data_dir.path().join("nested/demo.txt"), "hello").unwrap();
+
+        let response = build_multi_mount_app(vec![
+            FileMount::new("data", "Data", data_dir.path()),
+            FileMount::new("archive", "Archive", archive_dir.path()),
+        ])
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/files/api/move-selected")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"mount":"data","target_mount":"archive","paths":["nested/demo.txt"]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+
+        assert!(body.contains("\"job_id\":\"move-"));
+        assert!(body.contains("\"status_url\":\"/files/move-selected/jobs/move-"));
+        assert!(body.contains("\"source_mount_id\":\"data\""));
+        assert!(body.contains("\"target_mount_id\":\"archive\""));
     }
 
     #[tokio::test]

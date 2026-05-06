@@ -79,6 +79,13 @@ pub mod axum {
 
             Router::new()
                 .route(&routes.mount_path, get(index))
+                .route(&routes.api_mounts, get(api_mounts))
+                .route(&routes.api_entries, get(api_entries))
+                .route(&routes.api_search, get(api_search))
+                .route(&routes.api_storage, get(api_storage))
+                .route(&routes.api_delete_selected, post(api_delete_selected))
+                .route(&routes.api_download_selected, post(api_download_selected))
+                .route(&routes.api_move_selected, post(api_move_selected))
                 .route(&routes.browse, get(browse))
                 .route(&routes.delete_selected, post(delete_selected))
                 .route(&routes.download_selected, get(download_selected))
@@ -145,6 +152,198 @@ pub mod axum {
         )
     }
 
+    async fn api_mounts(State(state): State<AppState>) -> Response {
+        let routes = state.config.route_paths();
+        Json(ApiMountListPayload {
+            mounts: build_api_mounts(state.config.as_ref(), &routes),
+        })
+        .into_response()
+    }
+
+    async fn api_entries(
+        State(state): State<AppState>,
+        Query(params): Query<ApiEntriesParams>,
+    ) -> Response {
+        let routes = state.config.route_paths();
+
+        match selected_mount(state.config.as_ref(), params.mount.as_deref()).and_then(|mount| {
+            let service = file_service_response(mount)?;
+            let table_sort = parse_table_sort(params.sort.as_deref(), params.desc.as_deref())?;
+            let mut listing = service.list_dir(params.path.as_deref().unwrap_or_default())?;
+            sort_entries(&mut listing.entries, table_sort);
+            let storage_usage = service.storage_usage()?;
+
+            Ok(Json(ApiDirectoryListingPayload {
+                mount_id: mount.id.clone(),
+                mount_name: mount.name.clone(),
+                current_path: listing.current_path.clone(),
+                current_path_display: listing.current_path_display.clone(),
+                breadcrumbs: listing
+                    .breadcrumbs
+                    .iter()
+                    .map(|crumb| ApiBreadcrumbPayload {
+                        name: crumb.name.clone(),
+                        path: crumb.path.clone(),
+                    })
+                    .collect(),
+                total_entries: listing.total_entries,
+                entries: build_api_file_entries(&listing.entries, &routes, &mount.id),
+                storage_usage: api_storage_usage(&storage_usage),
+            }))
+        }) {
+            Ok(response) => response.into_response(),
+            Err(error) => api_error_response(&error),
+        }
+    }
+
+    async fn api_search(
+        State(state): State<AppState>,
+        Query(params): Query<ApiSearchParams>,
+    ) -> Response {
+        let routes = state.config.route_paths();
+
+        match selected_mount(state.config.as_ref(), params.mount.as_deref()).and_then(|mount| {
+            let service = file_service_response(mount)?;
+            let table_sort = parse_table_sort(params.sort.as_deref(), params.desc.as_deref())?;
+            let mut results = service.search(params.q.as_deref().unwrap_or_default())?;
+            sort_entries(&mut results.entries, table_sort);
+            let storage_usage = service.storage_usage()?;
+
+            Ok(Json(ApiSearchPayload {
+                mount_id: mount.id.clone(),
+                mount_name: mount.name.clone(),
+                query: results.query.clone(),
+                total_matches: results.total_matches,
+                is_truncated: results.is_truncated,
+                entries: build_api_file_entries(&results.entries, &routes, &mount.id),
+                storage_usage: api_storage_usage(&storage_usage),
+            }))
+        }) {
+            Ok(response) => response.into_response(),
+            Err(error) => api_error_response(&error),
+        }
+    }
+
+    async fn api_storage(
+        State(state): State<AppState>,
+        Query(params): Query<ApiStorageParams>,
+    ) -> Response {
+        match selected_mount(state.config.as_ref(), params.mount.as_deref()).and_then(|mount| {
+            let service = file_service_response(mount)?;
+            Ok(Json(api_storage_usage(&service.storage_usage()?)))
+        }) {
+            Ok(response) => response.into_response(),
+            Err(error) => api_error_response(&error),
+        }
+    }
+
+    async fn api_delete_selected(
+        State(state): State<AppState>,
+        Json(request): Json<ApiBatchRequest>,
+    ) -> Response {
+        match selected_mount(state.config.as_ref(), Some(request.mount.as_str())).and_then(|mount| {
+            let service = file_service_response(mount)?;
+            Ok(Json(ApiDeletePayload {
+                deleted_count: service.delete_entries(&request.paths)?.deleted_count,
+            }))
+        }) {
+            Ok(response) => response.into_response(),
+            Err(error) => api_error_response(&error),
+        }
+    }
+
+    async fn api_download_selected(
+        State(state): State<AppState>,
+        Json(request): Json<ApiDownloadRequest>,
+    ) -> Response {
+        let routes = state.config.route_paths();
+
+        match selected_mount(state.config.as_ref(), Some(request.mount.as_str())).and_then(|mount| {
+            let service = file_service_response(mount)?;
+            let assets = service.collect_download_assets(&request.paths)?;
+            let download_mode =
+                parse_download_mode(request.mode.as_deref(), request.structure.as_deref())?;
+
+            match download_mode {
+                DownloadMode::Individual => Ok(Json(ApiDownloadPayload {
+                    mode: "individual",
+                    total_files: assets.len(),
+                    files: assets
+                        .iter()
+                        .map(|asset| ApiDownloadFilePayload {
+                            relative_path: asset.relative_path.clone(),
+                            download_url: routes.raw_file_url_for_mount(&mount.id, &asset.relative_path),
+                        })
+                        .collect(),
+                    job_id: None,
+                    status_url: None,
+                    file_url: None,
+                })),
+                DownloadMode::ArchivePreserve | DownloadMode::ArchiveFlat => {
+                    let layout = match download_mode {
+                        DownloadMode::ArchivePreserve => ArchiveLayout::PreservePaths,
+                        DownloadMode::ArchiveFlat => ArchiveLayout::Flatten,
+                        DownloadMode::Individual => unreachable!(),
+                    };
+                    let job_id = start_archive_job(&state, assets, layout);
+                    Ok(Json(ApiDownloadPayload {
+                        mode: match layout {
+                            ArchiveLayout::PreservePaths => "archive-preserve",
+                            ArchiveLayout::Flatten => "archive-flat",
+                        },
+                        total_files: archive_job_total_files(&state, &job_id),
+                        files: Vec::new(),
+                        status_url: Some(routes.download_job_status_url(&job_id)),
+                        file_url: Some(routes.download_job_file_url(&job_id)),
+                        job_id: Some(job_id),
+                    }))
+                }
+            }
+        }) {
+            Ok(response) => response.into_response(),
+            Err(error) => api_error_response(&error),
+        }
+    }
+
+    async fn api_move_selected(
+        State(state): State<AppState>,
+        Json(request): Json<ApiMoveRequest>,
+    ) -> Response {
+        let routes = state.config.route_paths();
+
+        match selected_mount(state.config.as_ref(), Some(request.mount.as_str())).and_then(
+            |source_mount| {
+                let target_mount = selected_target_mount(
+                    state.config.as_ref(),
+                    source_mount,
+                    Some(request.target_mount.as_str()),
+                )?;
+                let source_service = file_service_response(source_mount)?;
+                let target_service = file_service_response(target_mount)?;
+                let total_items =
+                    source_service.move_operation_count_to(&request.paths, &target_service)?;
+                let job_id = start_move_job(
+                    &state,
+                    source_service,
+                    target_service,
+                    request.paths,
+                    total_items,
+                );
+
+                Ok(Json(ApiMovePayload {
+                    job_id: job_id.clone(),
+                    total_items,
+                    status_url: routes.move_job_status_url(&job_id),
+                    source_mount_id: source_mount.id.clone(),
+                    target_mount_id: target_mount.id.clone(),
+                }))
+            },
+        ) {
+            Ok(response) => response.into_response(),
+            Err(error) => api_error_response(&error),
+        }
+    }
+
     #[derive(Debug, Default, Deserialize)]
     struct BrowseParams {
         mount: Option<String>,
@@ -202,6 +401,48 @@ pub mod axum {
         mount: Option<String>,
         target_mount: Option<String>,
         batch: Option<String>,
+    }
+
+    #[derive(Debug, Default, Deserialize)]
+    struct ApiEntriesParams {
+        mount: Option<String>,
+        path: Option<String>,
+        sort: Option<String>,
+        desc: Option<String>,
+    }
+
+    #[derive(Debug, Default, Deserialize)]
+    struct ApiSearchParams {
+        mount: Option<String>,
+        q: Option<String>,
+        sort: Option<String>,
+        desc: Option<String>,
+    }
+
+    #[derive(Debug, Default, Deserialize)]
+    struct ApiStorageParams {
+        mount: Option<String>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct ApiBatchRequest {
+        mount: String,
+        paths: Vec<String>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct ApiDownloadRequest {
+        mount: String,
+        paths: Vec<String>,
+        mode: Option<String>,
+        structure: Option<String>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct ApiMoveRequest {
+        mount: String,
+        target_mount: String,
+        paths: Vec<String>,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -280,6 +521,111 @@ pub mod axum {
         current_percent: u8,
         status_line: String,
         error: Option<String>,
+    }
+
+    #[derive(Debug, Serialize)]
+    struct ApiErrorPayload {
+        error: String,
+    }
+
+    #[derive(Debug, Serialize)]
+    struct ApiMountPayload {
+        id: String,
+        name: String,
+        available: bool,
+        error_message: Option<String>,
+        browse_url: String,
+        raw_url: String,
+    }
+
+    #[derive(Debug, Serialize)]
+    struct ApiMountListPayload {
+        mounts: Vec<ApiMountPayload>,
+    }
+
+    #[derive(Debug, Serialize)]
+    struct ApiBreadcrumbPayload {
+        name: String,
+        path: String,
+    }
+
+    #[derive(Debug, Serialize)]
+    struct ApiStorageUsagePayload {
+        used_bytes: u64,
+        available_bytes: u64,
+        total_bytes: u64,
+        used_percent: u8,
+        used_label: String,
+        available_label: String,
+        total_label: String,
+    }
+
+    #[derive(Debug, Serialize)]
+    struct ApiFileEntryPayload {
+        name: String,
+        relative_path: String,
+        parent_relative_path: String,
+        kind: &'static str,
+        is_directory: bool,
+        size_bytes: u64,
+        modified_unix_seconds: Option<u64>,
+        size_label: String,
+        modified_label: String,
+        permissions_label: String,
+        download_url: Option<String>,
+    }
+
+    #[derive(Debug, Serialize)]
+    struct ApiDirectoryListingPayload {
+        mount_id: String,
+        mount_name: String,
+        current_path: String,
+        current_path_display: String,
+        breadcrumbs: Vec<ApiBreadcrumbPayload>,
+        total_entries: usize,
+        entries: Vec<ApiFileEntryPayload>,
+        storage_usage: ApiStorageUsagePayload,
+    }
+
+    #[derive(Debug, Serialize)]
+    struct ApiSearchPayload {
+        mount_id: String,
+        mount_name: String,
+        query: String,
+        total_matches: usize,
+        is_truncated: bool,
+        entries: Vec<ApiFileEntryPayload>,
+        storage_usage: ApiStorageUsagePayload,
+    }
+
+    #[derive(Debug, Serialize)]
+    struct ApiDeletePayload {
+        deleted_count: usize,
+    }
+
+    #[derive(Debug, Serialize)]
+    struct ApiDownloadFilePayload {
+        relative_path: String,
+        download_url: String,
+    }
+
+    #[derive(Debug, Serialize)]
+    struct ApiDownloadPayload {
+        mode: &'static str,
+        total_files: usize,
+        files: Vec<ApiDownloadFilePayload>,
+        job_id: Option<String>,
+        status_url: Option<String>,
+        file_url: Option<String>,
+    }
+
+    #[derive(Debug, Serialize)]
+    struct ApiMovePayload {
+        job_id: String,
+        total_items: usize,
+        status_url: String,
+        source_mount_id: String,
+        target_mount_id: String,
     }
 
     async fn browse(State(state): State<AppState>, Query(params): Query<BrowseParams>) -> Response {
@@ -823,6 +1169,21 @@ pub mod axum {
             .into_response()
     }
 
+    fn api_error_response(error: &FileServiceError) -> Response {
+        let status = match error {
+            FileServiceError::InvalidRoot(_) => StatusCode::SERVICE_UNAVAILABLE,
+            FileServiceError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            FileServiceError::InvalidPath(_)
+            | FileServiceError::AlreadyExists(_)
+            | FileServiceError::NotADirectory(_)
+            | FileServiceError::NotAFile(_)
+            | FileServiceError::OutsideRoot(_) => StatusCode::BAD_REQUEST,
+            FileServiceError::NotFound(_) => StatusCode::NOT_FOUND,
+        };
+
+        (status, Json(ApiErrorPayload { error: error.to_string() })).into_response()
+    }
+
     fn render_mount_unavailable_view(
         config: &FileServerConfig,
         routes: &crate::RoutePaths,
@@ -854,6 +1215,81 @@ pub mod axum {
         .to_string();
 
         Ok(Html(html).into_response())
+    }
+
+    fn build_api_mounts(
+        config: &FileServerConfig,
+        routes: &crate::RoutePaths,
+    ) -> Vec<ApiMountPayload> {
+        config
+            .mounts()
+            .iter()
+            .map(|mount| {
+                let error_message = match FileService::new(mount.root_dir.clone()) {
+                    Ok(_) => None,
+                    Err(error) => Some(error.to_string()),
+                };
+
+                ApiMountPayload {
+                    id: mount.id.clone(),
+                    name: mount.name.clone(),
+                    available: error_message.is_none(),
+                    error_message,
+                    browse_url: shell_state_url(
+                        routes,
+                        &mount.id,
+                        "",
+                        "",
+                        TableSort {
+                            key: None,
+                            desc: false,
+                        },
+                    ),
+                    raw_url: routes.raw_file_url_for_mount(&mount.id, ""),
+                }
+            })
+            .collect()
+    }
+
+    fn api_storage_usage(storage: &crate::StorageUsage) -> ApiStorageUsagePayload {
+        ApiStorageUsagePayload {
+            used_bytes: storage.used_bytes,
+            available_bytes: storage.available_bytes,
+            total_bytes: storage.total_bytes,
+            used_percent: storage.used_percent,
+            used_label: storage.used_label.clone(),
+            available_label: storage.available_label.clone(),
+            total_label: storage.total_label.clone(),
+        }
+    }
+
+    fn build_api_file_entries(
+        entries: &[crate::FileEntry],
+        routes: &crate::RoutePaths,
+        mount_id: &str,
+    ) -> Vec<ApiFileEntryPayload> {
+        entries
+            .iter()
+            .map(|entry| ApiFileEntryPayload {
+                name: entry.name.clone(),
+                relative_path: entry.relative_path.clone(),
+                parent_relative_path: entry.parent_relative_path.clone(),
+                kind: match entry.kind {
+                    crate::FileKind::File => "file",
+                    crate::FileKind::Directory => "directory",
+                    crate::FileKind::Symlink => "symlink",
+                    crate::FileKind::Other => "other",
+                },
+                is_directory: entry.is_directory,
+                size_bytes: entry.size_bytes,
+                modified_unix_seconds: entry.modified_unix_seconds,
+                size_label: entry.size_label.clone(),
+                modified_label: entry.modified_label.clone(),
+                permissions_label: entry.permissions_label.clone(),
+                download_url: (!entry.is_directory)
+                    .then(|| routes.raw_file_url_for_mount(mount_id, &entry.relative_path)),
+            })
+            .collect()
     }
 
     fn render_browse_view(

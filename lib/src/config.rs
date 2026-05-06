@@ -227,6 +227,14 @@ impl Default for FeatureFlags {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoutePaths {
     pub mount_path: String,
+    pub api_root: String,
+    pub api_mounts: String,
+    pub api_entries: String,
+    pub api_search: String,
+    pub api_storage: String,
+    pub api_delete_selected: String,
+    pub api_download_selected: String,
+    pub api_move_selected: String,
     pub browse: String,
     pub search: String,
     pub preview: String,
@@ -245,6 +253,14 @@ impl RoutePaths {
         let mount_path = normalize_mount_path(mount_path);
 
         Self {
+            api_root: join_mount_path(&mount_path, "api"),
+            api_mounts: join_mount_path(&mount_path, "api/mounts"),
+            api_entries: join_mount_path(&mount_path, "api/entries"),
+            api_search: join_mount_path(&mount_path, "api/search"),
+            api_storage: join_mount_path(&mount_path, "api/storage"),
+            api_delete_selected: join_mount_path(&mount_path, "api/delete-selected"),
+            api_download_selected: join_mount_path(&mount_path, "api/download-selected"),
+            api_move_selected: join_mount_path(&mount_path, "api/move-selected"),
             browse: join_mount_path(&mount_path, "browse"),
             search: join_mount_path(&mount_path, "search"),
             preview: join_mount_path(&mount_path, "preview"),
@@ -344,6 +360,7 @@ mod tests {
         let routes = RoutePaths::new("/");
 
         assert_eq!(routes.mount_path, "/");
+        assert_eq!(routes.api_mounts, "/api/mounts");
         assert_eq!(routes.browse, "/browse");
         assert_eq!(routes.static_styles_css, "/static/styles.css");
     }
