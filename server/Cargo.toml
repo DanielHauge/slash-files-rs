@@ -2,14 +2,12 @@
 name = "server"
 version = "0.1.0"
 edition = "2024"
+publish = false
 
 [dependencies]
-axum = "0.8.9"
-lib = { path = "../lib", features = ["axum"] }
-tokio = { version = "1.52.2", features = ["full"] }
-tower-http = { version = "0.6.9", features = ["full"] }
+actix-web = "4.11.0"
+slash_files = { package = "slash-files-rs", path = "../lib", features = ["actix-web"] }
 
 [dev-dependencies]
 tempfile = "3.20.0"
-tower = { version = "0.5.2", features = ["util"] }
 zip = { version = "2.4.2", default-features = false, features = ["deflate"] }

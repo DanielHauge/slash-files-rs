@@ -1,21 +1,34 @@
 [package]
-name = "lib"
+name = "slash-files-rs"
 version = "0.1.0"
 edition = "2024"
+description = "Configurable Rust file browser with HTMX UI, JSON API, previews, batch operations, and multi-framework adapters."
+readme = "../README.md"
+documentation = "https://docs.rs/slash-files-rs"
+license = "MIT"
+keywords = ["files", "browser", "htmx", "axum", "actix"]
+categories = ["filesystem", "web-programming"]
+
+[lib]
+name = "slash_files"
 
 [features]
 default = []
 axum = ["dep:axum", "dep:tokio"]
+actix-web = ["dep:actix-web"]
+poem = ["dep:poem", "dep:tokio"]
 
 [dependencies]
+actix-web = { version = "4.11.0", optional = true }
 askama = { version = "0.16.0", features = ["full"] }
 axum = { version = "0.8.9", optional = true }
+poem = { version = "3.1.12", optional = true, features = ["test"] }
 fs2 = "0.4.3"
 mime_guess = "2.0.5"
 percent-encoding = "2.3.1"
 serde = { version = "1.0.228", features = ["derive"] }
-time = { version = "0.3.44", features = ["formatting", "macros"] }
 tokio = { version = "1.52.2", features = ["rt", "sync"], optional = true }
+time = { version = "0.3.44", features = ["formatting", "macros"] }
 urlencoding = "2.1.3"
 zip = { version = "2.4.2", default-features = false, features = ["deflate"] }
 
